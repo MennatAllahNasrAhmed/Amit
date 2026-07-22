@@ -23,6 +23,22 @@ This repository is designed for Python projects related to Machine Learning.
     - Code
     - Materials
 
+## Additional Python Scripts
+
+- hello.py
+  - Prints a welcome message.
+
+
+### variables.py
+- Demonstrates how to create variables and store different data types in Python.
+
+Example:
+
+name = "Menna"
+age = 21
+
+print(name, age)
+
 ## Getting Started
 
 To get started with this project, clone the repository and navigate to the `python-for-ml` folder.
