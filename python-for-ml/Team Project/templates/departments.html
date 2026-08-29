@@ -1,0 +1,11 @@
+
+{% extends "base.html" %}
+{% block title %}Departments{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">MANAGEMENT</p><h1>Departments</h1><p>Organize hospital departments and their resources.</p></div><button class="primary" onclick="openModal('deptModal')">+ Add Department</button></div>
+<div class="dept-grid">
+{% for d in departments %}<div class="department-card" data-search="{{ d.name }}"><div class="dept-avatar large">{{ d.name[0] }}</div><h2>{{ d.name }}</h2><p>Hospital department</p><div class="dept-stats"><div><strong>{{ d.patients }}</strong><span>Patients</span></div><div><strong>{{ d.staff }}</strong><span>Staff</span></div></div></div>{% endfor %}
+</div>
+<div class="modal" id="deptModal"><div class="modal-box"><button class="close" onclick="closeModal('deptModal')">×</button><h2>Add Department</h2><p>Create a new hospital department.</p><form method="POST" action="{{ url_for('add_department') }}"><label>Department Name<input name="name" placeholder="e.g. Orthopedics" required></label><button class="primary full">Create Department</button></form></div></div>
+<script>function openModal(id){document.getElementById(id).classList.add('show')}function closeModal(id){document.getElementById(id).classList.remove('show')}</script>
+{% endblock %}
