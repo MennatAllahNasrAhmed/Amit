@@ -1,0 +1,4 @@
+# proparety function :
+function act as attributes
+
+
