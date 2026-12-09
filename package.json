@@ -1,0 +1,40 @@
+import pytest
+
+from glucocare.ml import RiskModel
+
+
+@pytest.fixture(scope="module")
+def model():
+    return RiskModel()
+
+
+REC = dict(age=50, gender="Male", height_cm=172, weight_kg=85, bmi=28.7, systolic_bp=135, diastolic_bp=85,
+           physical_activity="Low", smoking="Never", family_history=1, pregnancy=0, frequent_urination=0,
+           excessive_thirst=0, fatigue=0, blurred_vision=0, slow_healing=0, unexplained_weight_loss=0)
+
+
+def test_labs_move_the_estimate_in_the_right_direction(model):
+    normal = model.predict({**REC, "glucose_mg_dl": 90.0, "hba1c_percent": 5.2})
+    high = model.predict({**REC, "glucose_mg_dl": 230.0, "hba1c_percent": 8.4})
+    assert normal["mode"] == high["mode"] == "with_labs"
+    assert normal["level"] == "low" and high["level"] == "high"
+    assert high["probability"] > 0.9 > 0.1 > normal["probability"]
+
+
+def test_mode_selection_and_single_lab(model):
+    assert model.predict(REC)["mode"] == "no_labs"
+    one = model.predict({**REC, "hba1c_percent": 7.9})
+    assert one["mode"] == "with_labs" and one["level"] in {"medium", "high"}
+
+
+def test_assumed_answers_are_not_blamed(model):
+    pred = model.predict({**REC, "_assumed_features": ["systolic_bp", "diastolic_bp", "family_history"]})
+    assert not {"systolic_bp", "diastolic_bp", "family_history"} & set(pred["top_factor_keys"])
+
+
+def test_metrics_are_reported_honestly(model):
+    assert model.meta["with_labs"]["roc_auc"] > model.meta["no_labs"]["roc_auc"] + 0.15
+    for mode in ("with_labs", "no_labs"):
+        m = model.meta[mode]
+        assert 0 < m["t_low"] < m["t_high"] < 1 and 0 <= m["ece"] < 0.1
+        assert set(m["subgroups"]) == {"sex", "age"}

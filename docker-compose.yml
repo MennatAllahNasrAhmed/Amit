@@ -1,0 +1,311 @@
+"""Train the two GlucoCare models and save them to models/.
+
+    python train_model.py [path/to/diabetes_risk_synthetic_dataset.csv]
+
+Outputs (all reproducible, seed fixed):
+    models/glucocare_models.joblib   the two calibrated models
+    models/MANIFEST.json             SHA-256 of the model file (verified at app start-up)
+    models/metrics.json              test metrics, calibration, subgroup metrics, risk-band cut-offs
+    docs/MODEL_CARD.md               human-readable model card generated from metrics.json
+
+no_labs   : trained on all rows, without glucose / HbA1c.
+with_labs : trained on rows that have at least one lab value; a missing lab stays NaN
+            (XGBoost handles NaN natively, so no median imputation is needed).
+
+Probabilities are calibrated (sigmoid, 5-fold). Risk-level cut-offs are chosen on
+out-of-fold TRAIN predictions only:
+    t_low  = highest cut-off that still keeps recall >= 0.90  (below it -> "low")
+    t_high = cut-off with the best F1                          (above it -> "high")
+Every reported number comes from the held-out test split, for the exact models that get deployed.
+"""
+import datetime
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import xgboost
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.metrics import (
+    average_precision_score,
+    brier_score_loss,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
+from xgboost import XGBClassifier
+
+from glucocare.ml import FEATURES_NO_LABS, FEATURES_WITH_LABS, LABS, MODEL_FILE, MODELS_DIR, build_features, sha256_of
+
+SEED = 42
+TARGET_RECALL = 0.90
+ROOT = Path(__file__).resolve().parent
+AGE_BANDS = [("18-39", 18, 39), ("40-59", 40, 59), ("60+", 60, 200)]
+
+
+def make_xgb():
+    return XGBClassifier(
+        n_estimators=300, learning_rate=0.05, max_depth=4,
+        subsample=0.8, colsample_bytree=0.8,
+        eval_metric="logloss", random_state=SEED, n_jobs=1,
+    )
+
+
+def pick_thresholds(y, p):
+    grid = np.arange(0.02, 0.95, 0.01)
+    rec = np.array([recall_score(y, p >= t) for t in grid])
+    ok = grid[rec >= TARGET_RECALL]
+    t_low = float(ok.max()) if len(ok) else float(grid.min())
+    f1 = np.array([f1_score(y, p >= t) for t in grid])
+    t_high = float(grid[int(f1.argmax())])
+    if t_high <= t_low:                       # keep the bands ordered
+        t_high = min(t_low + 0.10, 0.95)
+    return round(t_low, 2), round(t_high, 2)
+
+
+def expected_calibration_error(y, p, bins=10):
+    y, p = np.asarray(y), np.asarray(p)
+    edges = np.linspace(0, 1, bins + 1)
+    idx = np.clip(np.digitize(p, edges[1:-1]), 0, bins - 1)
+    ece = 0.0
+    for b in range(bins):
+        m = idx == b
+        if m.any():
+            ece += m.mean() * abs(y[m].mean() - p[m].mean())
+    return float(ece)
+
+
+def subgroup_metrics(Xte, yte, p, t_low):
+    """Performance per sex and age band on the test split (AUC guarded against tiny groups)."""
+    def one(mask):
+        n, pos = int(mask.sum()), int(yte[mask].sum())
+        out = {"n": n, "positive_rate": round(pos / n, 3) if n else None, "roc_auc": None, "recall_at_t_low": None}
+        if pos >= 10 and (n - pos) >= 10:
+            out["roc_auc"] = round(float(roc_auc_score(yte[mask], p[mask])), 3)
+        if pos >= 10:
+            out["recall_at_t_low"] = round(float(recall_score(yte[mask], p[mask] >= t_low)), 3)
+        return out
+
+    groups = {"sex": {"Female": one((Xte["is_male"] == 0).to_numpy()),
+                      "Male": one((Xte["is_male"] == 1).to_numpy())},
+              "age": {}}
+    age = Xte["age"].to_numpy()
+    for name, lo, hi in AGE_BANDS:
+        groups["age"][name] = one((age >= lo) & (age <= hi))
+    return groups
+
+
+def _band_rate(y, mask):
+    return round(float(y[mask].mean()), 3) if mask.any() else None
+
+
+def train_mode(name, Xtr, ytr, Xte, yte):
+    cal = CalibratedClassifierCV(make_xgb(), method="sigmoid", cv=5)
+    cv = StratifiedKFold(5, shuffle=True, random_state=SEED)
+    oof = cross_val_predict(cal, Xtr, ytr, cv=cv, method="predict_proba")[:, 1]
+    t_low, t_high = pick_thresholds(ytr, oof)
+
+    cal.fit(Xtr, ytr)
+    base = make_xgb().fit(Xtr, ytr)          # used only for per-user factor contributions
+    p = cal.predict_proba(Xte)[:, 1]
+    y_a = yte.to_numpy()
+    low, high = p < t_low, p >= t_high
+    mid = ~low & ~high
+
+    def at(t):
+        return {"recall": round(float(recall_score(yte, p >= t)), 3),
+                "precision": round(float(precision_score(yte, p >= t, zero_division=0)), 3)}
+
+    metrics = {
+        "n_train": int(len(Xtr)), "n_test": int(len(Xte)),
+        "positive_rate_test": round(float(yte.mean()), 3),
+        "roc_auc": round(float(roc_auc_score(yte, p)), 3),
+        "pr_auc": round(float(average_precision_score(yte, p)), 3),
+        "brier": round(float(brier_score_loss(yte, p)), 3),
+        "ece": round(expected_calibration_error(y_a, p), 3),
+        "t_low": t_low, "t_high": t_high,
+        "at_t_low": at(t_low), "at_t_high": at(t_high),
+        "band_positive_rate": {"low": _band_rate(y_a, low), "medium": _band_rate(y_a, mid),
+                               "high": _band_rate(y_a, high)},
+        "share_in_band": {"low": round(float(low.mean()), 3), "medium": round(float(mid.mean()), 3),
+                          "high": round(float(high.mean()), 3)},
+        "subgroups": subgroup_metrics(Xte.reset_index(drop=True), y_a, p, t_low),
+    }
+    print(f"[{name}] roc_auc={metrics['roc_auc']} pr_auc={metrics['pr_auc']} brier={metrics['brier']} "
+          f"ece={metrics['ece']} t_low={t_low} t_high={t_high}")
+    return {"calibrated": cal, "base": base, "t_low": t_low, "t_high": t_high}, metrics
+
+
+def fmt(v):
+    if v is None:
+        return "n/a"
+    return f"{v:g}" if isinstance(v, float) else str(v)
+
+
+def write_model_card(m, df, csv_hash):
+    lab_missing = {c: round(float(df[c].isna().mean()) * 100) for c in LABS}
+    rows = []
+    for mode, label in (("with_labs", "With lab tests"), ("no_labs", "Without lab tests")):
+        r = m[mode]
+        rows.append(f"| {label} | {r['n_test']} | {r['roc_auc']} | {r['pr_auc']} | {r['brier']} | {r['ece']} | "
+                    f"{r['at_t_low']['recall']} / {r['at_t_low']['precision']} | "
+                    f"{r['at_t_high']['recall']} / {r['at_t_high']['precision']} |")
+
+    def sub_table(mode):
+        out = ["| Group | n (test) | Positive rate | ROC-AUC | Recall at low cut-off |", "|---|---|---|---|---|"]
+        for kind in ("sex", "age"):
+            for g, v in m[mode]["subgroups"][kind].items():
+                out.append(f"| {g} | {v['n']} | {fmt(v['positive_rate'])} | {fmt(v['roc_auc'])} | "
+                           f"{fmt(v['recall_at_t_low'])} |")
+        return "\n".join(out)
+
+    def band_table(mode):
+        r = m[mode]
+        return "\n".join([
+            "| Band | Cut-off | Share of test set | Share with positive label |", "|---|---|---|---|",
+            f"| Low | p < {r['t_low']} | {fmt(r['share_in_band']['low'])} | {fmt(r['band_positive_rate']['low'])} |",
+            f"| Medium | {r['t_low']} to {r['t_high']} | {fmt(r['share_in_band']['medium'])} | "
+            f"{fmt(r['band_positive_rate']['medium'])} |",
+            f"| High | p >= {r['t_high']} | {fmt(r['share_in_band']['high'])} | "
+            f"{fmt(r['band_positive_rate']['high'])} |"])
+
+    gaps = []
+    for mode, label in (("with_labs", "With labs"), ("no_labs", "Without labs")):
+        for kind, groups in m[mode]["subgroups"].items():
+            for g, v in groups.items():
+                r = v["recall_at_t_low"]
+                if r is not None and r < TARGET_RECALL - 0.05:
+                    gaps.append(f"* **{label}, {kind} {g}**: recall at the low cut-off is {r:g} "
+                                f"(target {TARGET_RECALL:g}), so more true cases than intended fall in the *low* band.")
+    gap_text = "\n".join(gaps) if gaps else f"No group is more than 0.05 below the recall target of {TARGET_RECALL:g}."
+
+    nl = "\n"
+    card = f"""# GlucoCare Model Card
+
+_Generated by `train_model.py` on {datetime.date.today().isoformat()}. Do not edit by hand; re-run the script._
+
+## Summary
+GlucoCare estimates the **probability that an adult currently has elevated blood sugar in the diabetes range**,
+from questionnaire answers and (optionally) a glucose and/or HbA1c result. It returns a **risk band**
+(low / medium / high), not a diagnosis. It is a **student/experimental project trained on a synthetic dataset**.
+
+| | |
+|---|---|
+| Model family | XGBoost (300 trees, depth 4) + sigmoid calibration (5-fold) |
+| Two operating modes | `with_labs` (glucose and/or HbA1c given) and `no_labs` |
+| Training data | `diabetes_risk_synthetic_dataset.csv`, {len(df)} rows, SHA-256 `{csv_hash[:16]}...` |
+| Positive label | `diabetes` = 1 for {df['diabetes'].mean() * 100:.1f}% of rows |
+| Missing labs in data | glucose {lab_missing['glucose_mg_dl']}%, HbA1c {lab_missing['hba1c_percent']}% |
+| Library versions | xgboost {xgboost.__version__}, pandas {pd.__version__}, numpy {np.__version__} |
+| Split | 80/20 stratified, seed {SEED}; all numbers below are on the 20% test split |
+
+## Intended use
+* Educational demonstration of a screening-style questionnaire and risk estimate.
+* Adults (18-90) **without** a known diabetes diagnosis.
+
+## Out of scope (do not use for)
+* Diagnosis, treatment decisions, insulin or medication advice.
+* People already diagnosed with diabetes, children and adolescents, gestational diabetes screening.
+* Any real-world clinical or commercial use without validation on real, representative patient data and
+  the regulatory review that applies in your country.
+
+## Performance (held-out test split)
+Cut-offs are chosen on training out-of-fold predictions: **low** = highest cut-off keeping recall >= {TARGET_RECALL};
+**high** = best F1.
+
+| Mode | n | ROC-AUC | PR-AUC | Brier | ECE | Recall / precision at low cut-off | Recall / precision at high cut-off |
+|---|---|---|---|---|---|---|---|
+{nl.join(rows)}
+
+### Risk bands: with lab tests
+{band_table('with_labs')}
+
+### Risk bands: without lab tests
+{band_table('no_labs')}
+
+In `no_labs` mode the **high** band is *not* "probably diabetic": it only means risk factors are above average
+(see the share with a positive label above). Without a lab value the model has far less information.
+
+## Subgroup performance
+Large gaps between groups would be a fairness warning. Groups with fewer than 10 positives or negatives
+show `n/a` for AUC because the estimate would be meaningless. Differences between small groups are mostly noise.
+
+**Notable gaps (generated from the numbers below):**
+{gap_text}
+
+### With lab tests
+{sub_table('with_labs')}
+
+### Without lab tests
+{sub_table('no_labs')}
+
+## Limitations and ethical considerations
+* **Synthetic data.** The numbers above measure how well the model learned the rules used to generate the dataset,
+  not how it would perform on real patients. Expect lower, different performance in reality.
+* **Target definition.** Positive cases have glucose/HbA1c in the diagnostic range, so the model estimates the chance of
+  *current* elevated sugar, not the chance of developing diabetes later.
+* **Lab values drive the estimate.** Without them performance drops sharply (compare ROC-AUC above).
+* **Symptoms** carry almost no signal in this dataset, which is unlike real life; they are collected for awareness
+  only and should not be over-interpreted.
+* **Assumed answers.** If a user does not know their blood pressure or family history, the app substitutes
+  a population median / "no"; those answers are excluded from the "main factors" explanation.
+* **No sensitive attributes beyond sex and age** are used; the app does not store answers (see the privacy notice).
+* **Model integrity.** The app refuses to start if the model file does not match `models/MANIFEST.json`.
+
+## Re-training
+```bash
+pip install -r requirements.txt
+python train_model.py            # regenerates models/, metrics.json and this card
+```
+
+## ملخص بالعربي
+النموذج ده بيقدّر **احتمال وجود ارتفاع في السكر حالياً** عند بالغين من إجاباتهم على أسئلة وتحليل جلوكوز أو HbA1c لو
+متاح. متدرّب على **بيانات اصطناعية** فالأرقام تجريبية ومش تشخيص طبي. من غير تحاليل الدقة بتقل بشكل كبير.
+"""
+    out = ROOT / "docs" / "MODEL_CARD.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(card, encoding="utf-8")
+
+
+def main():
+    csv = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "data" / "diabetes_risk_synthetic_dataset.csv"
+    df = pd.read_csv(csv)
+    y = df["diabetes"]
+    X = build_features(df)
+
+    Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, random_state=SEED, stratify=y)
+
+    modes, metrics = {}, {}
+    modes["no_labs"], metrics["no_labs"] = train_mode(
+        "no_labs", Xtr[FEATURES_NO_LABS], ytr, Xte[FEATURES_NO_LABS], yte)
+    # Xtr/Xte keep age and sex so the subgroup report can use them; models only see their own feature list.
+    tr_has = Xtr[LABS].notna().any(axis=1)
+    te_has = Xte[LABS].notna().any(axis=1)
+    modes["with_labs"], metrics["with_labs"] = train_mode(
+        "with_labs", Xtr.loc[tr_has, FEATURES_WITH_LABS], ytr[tr_has],
+        Xte.loc[te_has, FEATURES_WITH_LABS], yte[te_has])
+
+    MODELS_DIR.mkdir(exist_ok=True)
+    model_path = MODELS_DIR / MODEL_FILE
+    joblib.dump({"modes": modes}, model_path)
+    csv_hash = hashlib.sha256(csv.read_bytes()).hexdigest()
+    (MODELS_DIR / "MANIFEST.json").write_text(json.dumps({
+        "file": MODEL_FILE, "sha256": sha256_of(model_path), "trained_on": datetime.date.today().isoformat(),
+        "dataset_sha256": csv_hash, "xgboost": xgboost.__version__, "seed": SEED,
+    }, indent=2), encoding="utf-8")
+
+    # Population medians, used when the user answers "I don't know" for blood pressure
+    metrics["medians"] = {"systolic_bp": float(df["systolic_bp"].median()),
+                          "diastolic_bp": float(df["diastolic_bp"].median())}
+    (MODELS_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_model_card(metrics, df, csv_hash)
+    print("Saved models to", MODELS_DIR, "and docs/MODEL_CARD.md")
+
+
+if __name__ == "__main__":
+    main()

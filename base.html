@@ -1,0 +1,53 @@
+"""Configuration, read from environment variables (12-factor style).
+
+GLUCOCARE_ENV   development (default) | production | testing
+SECRET_KEY      REQUIRED in production (used to derive the session-cookie encryption key)
+COOKIE_SECURE  "1"/"0": send the session cookie only over HTTPS (default 1 in production, else 0)
+SESSION_MINUTES inactivity timeout of the encrypted session cookie (default 30)
+RATE_LIMIT_PER_MIN, RATE_LIMIT_START_PER_MIN   per-IP limits for /api/chat and /api/start
+TRUST_PROXY     "1" when running behind a reverse proxy that sets X-Forwarded-For
+LOG_LEVEL       INFO (default)
+ANTHROPIC_API_KEY / ANTHROPIC_MODEL   optional: enable LLM answers to free-text questions
+"""
+import os
+import secrets
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+class Config:
+    ENV = os.getenv("GLUCOCARE_ENV", "development").lower()
+    TESTING = ENV == "testing"
+    PRODUCTION = ENV == "production"
+
+    SECRET_KEY = os.getenv("SECRET_KEY") or ""
+    SESSION_MINUTES = _int("SESSION_MINUTES", 30)
+    SESSION_COOKIE_NAME = "gc_session"
+    # Secure cookies need HTTPS (browsers exempt http://localhost, Safari does not). Set COOKIE_SECURE=0
+    # only for plain-HTTP testing; never in a real deployment.
+    SESSION_COOKIE_SECURE = os.getenv("COOKIE_SECURE", "1" if PRODUCTION else "0") == "1"
+    SESSION_COOKIE_SAMESITE = "Lax"
+
+    RATE_LIMIT_PER_MIN = _int("RATE_LIMIT_PER_MIN", 60)
+    RATE_LIMIT_START_PER_MIN = _int("RATE_LIMIT_START_PER_MIN", 20)
+    TRUST_PROXY = os.getenv("TRUST_PROXY", "0") == "1"
+
+    MAX_CONTENT_LENGTH = 8 * 1024        # the API only ever receives tiny JSON bodies
+    JSON_AS_ASCII = False
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+    @classmethod
+    def validate(cls) -> None:
+        if not cls.SECRET_KEY:
+            if cls.PRODUCTION:
+                raise RuntimeError("SECRET_KEY must be set when GLUCOCARE_ENV=production "
+                                   "(e.g. python -c \"import secrets; print(secrets.token_hex(32))\").")
+            # development / testing: random per process (sessions reset on restart)
+            cls.SECRET_KEY = secrets.token_hex(32)
+        elif cls.PRODUCTION and len(cls.SECRET_KEY) < 32:
+            raise RuntimeError("SECRET_KEY must be at least 32 characters in production.")

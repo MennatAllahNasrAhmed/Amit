@@ -1,0 +1,36 @@
+"""Stateless, encrypted session cookie.
+
+The conversation state (health answers) is serialised to JSON and encrypted + authenticated with
+Fernet (AES-128-CBC + HMAC-SHA256) using a key derived from SECRET_KEY. Consequences:
+  * the browser (or an extension) cannot read the answers, and cannot forge or edit them;
+  * nothing is stored on the server, so there is nothing to leak or to retain;
+  * the token carries its own timestamp, so it expires after SESSION_MINUTES of inactivity
+    (the cookie is re-issued on every response, giving a rolling timeout);
+  * it works unchanged with several gunicorn workers.
+"""
+import base64
+import hashlib
+import json
+
+from cryptography.fernet import Fernet, InvalidToken
+
+
+class SessionCodec:
+    def __init__(self, secret_key: str, ttl_seconds: int):
+        digest = hashlib.sha256(b"glucocare-session|" + secret_key.encode()).digest()
+        self._fernet = Fernet(base64.urlsafe_b64encode(digest))
+        self.ttl = ttl_seconds
+
+    def seal(self, state: dict) -> str:
+        return self._fernet.encrypt(json.dumps(state, separators=(",", ":")).encode()).decode()
+
+    def unseal(self, token):
+        """Return the state dict, or None if missing, tampered with, or expired."""
+        if not token:
+            return None
+        try:
+            raw = self._fernet.decrypt(token.encode(), ttl=self.ttl)
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (InvalidToken, ValueError, UnicodeError):
+            return None

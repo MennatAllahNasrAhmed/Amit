@@ -1,0 +1,391 @@
+"""All user-facing text, in Arabic (Egyptian colloquial) and English."""
+import re
+
+LANGS = ("ar", "en")
+DEFAULT_LANG = "ar"
+
+S = {
+    # ------------------------------------------------------------------ general
+    "disclaimer": {
+        "ar": "⚠️ النتيجة دي تقدير تجريبي مبني على بيانات اصطناعية (Synthetic) ومش تشخيص طبي. لو قلقان على صحتك راجع دكتور.",
+        "en": "⚠️ This is an experimental estimate based on synthetic data, not a medical diagnosis. If you're worried about your health, see a doctor.",
+    },
+    "welcome": {
+        "ar": "أهلاً بيك في GlucoCare 👋\nأنا هساعدك تعرف تقدير مبدئي لاحتمال وجود ارتفاع في السكر، وهسألك كام سؤال بسيط.",
+        "en": "Welcome to GlucoCare 👋\nI'll give you a rough estimate of the chance of elevated blood sugar. I'll ask you a few simple questions.",
+    },
+    "emergency": {
+        "ar": "🚨 الأعراض اللي ذكرتها ممكن تكون خطيرة ومحتاجة تدخل طبي فوري.\nاتصل بالإسعاف (123 في مصر) أو روح أقرب طوارئ دلوقتي، ومتستناش نتيجة أي تطبيق.",
+        "en": "🚨 The symptoms you mentioned could be serious and need immediate medical attention.\nCall emergency services (123 in Egypt) or go to the nearest ER now. Don't wait for any app's result.",
+    },
+    "lang_changed": {"ar": "تمام، هكمل معاك بالعربي 👍", "en": "Sure, I'll continue in English 👍"},
+    "need_answer": {"ar": "محتاج إجابة عشان نكمل 🙂", "en": "I need an answer to continue 🙂"},
+    "misunderstood": {
+        "ar": "مفهمتش إجابتك، ممكن توضحها أو تختار من الأزرار؟",
+        "en": "I didn't understand that. Could you rephrase or pick one of the buttons?",
+    },
+    "back_to_question": {"ar": "نرجع لسؤالنا:", "en": "Back to our question:"},
+    "analyzed": {"ar": "تمام، حلّلت بياناتك 👇", "en": "Done, I've analyzed your data 👇"},
+    "done_fallback": {
+        "ar": "تقدر تسألني عن السكر التراكمي أو الأعراض أو التحاليل، أو تبدأ تقدير جديد.",
+        "en": "You can ask me about HbA1c, symptoms or lab tests, or start a new estimate.",
+    },
+    "ph_done": {"ar": "اسألني عن السكر...", "en": "Ask me about diabetes..."},
+    "opt_restart": {"ar": "ابدأ من جديد", "en": "Start over"},
+    "opt_calc": {"ar": "احسب النتيجة ✅", "en": "Calculate ✅"},
+    "opt_yes": {"ar": "نعم", "en": "Yes"},
+    "opt_no": {"ar": "لا", "en": "No"},
+    "opt_unknown": {"ar": "مش عارف", "en": "I don't know"},
+
+    # ------------------------------------------------------------------ questions
+    "q_age": {"ar": "كام سنك؟ (من 18 لـ 90)", "en": "How old are you? (18 to 90)"},
+    "ph_age": {"ar": "مثال: 35", "en": "e.g. 35"},
+    "q_gender": {"ar": "النوع؟", "en": "What's your sex?"},
+    "opt_male": {"ar": "ذكر", "en": "Male"},
+    "opt_female": {"ar": "أنثى", "en": "Female"},
+    "q_height": {"ar": "طولك كام بالسنتيمتر؟", "en": "How tall are you, in centimetres?"},
+    "ph_height": {"ar": "مثال: 170", "en": "e.g. 170"},
+    "q_weight": {"ar": "وزنك كام بالكيلو؟", "en": "What's your weight in kilograms?"},
+    "ph_weight": {"ar": "مثال: 75", "en": "e.g. 75"},
+    "q_bp": {
+        "ar": "ضغط الدم بتاعك كام؟ اكتبه كده: 120/80\nولو مش عارف اضغط \"مش عارف\" وهستخدم متوسط تقريبي.",
+        "en": "What's your blood pressure? Write it like this: 120/80\nIf you don't know, tap \"I don't know\" and I'll use an approximate average.",
+    },
+    "ph_bp": {"ar": "مثال: 120/80", "en": "e.g. 120/80"},
+    "q_activity": {"ar": "مستوى نشاطك البدني؟", "en": "How physically active are you?"},
+    "opt_act_low": {"ar": "قليل (قاعد أغلب اليوم ومفيش رياضة)", "en": "Low (mostly sitting, no exercise)"},
+    "opt_act_mod": {"ar": "متوسط (مشي أو رياضة خفيفة 1–3 مرات في الأسبوع)", "en": "Moderate (walking or light exercise 1–3 times a week)"},
+    "opt_act_high": {"ar": "عالي (رياضة منتظمة 4 مرات أو أكتر في الأسبوع)", "en": "High (regular exercise 4+ times a week)"},
+    "q_smoking": {"ar": "بتدخن؟", "en": "Do you smoke?"},
+    "opt_smoke_never": {"ar": "لا، عمري ما دخنت", "en": "No, never smoked"},
+    "opt_smoke_former": {"ar": "كنت بدخن وبطلت", "en": "I used to, but quit"},
+    "opt_smoke_current": {"ar": "أيوه، بدخن حالياً", "en": "Yes, I currently smoke"},
+    "q_family": {
+        "ar": "حد من عيلتك المقربة (أب، أم، أخ، أخت) عنده سكر؟",
+        "en": "Does anyone in your close family (parent, sibling) have diabetes?",
+    },
+    "q_pregnancy": {"ar": "هل إنتِ حامل حالياً؟", "en": "Are you currently pregnant?"},
+    "q_symptoms": {
+        "ar": "حاسس بأي من الأعراض دي مؤخراً؟ اختار كل اللي ينطبق عليك واضغط تأكيد.",
+        "en": "Have you noticed any of these symptoms recently? Select all that apply, then confirm.",
+    },
+    "sym_frequent_urination": {"ar": "بدخل الحمام كتير (كثرة التبول)", "en": "Urinating very often"},
+    "sym_excessive_thirst": {"ar": "عطشان بشكل مش طبيعي", "en": "Unusually thirsty"},
+    "sym_fatigue": {"ar": "تعبان ومرهق على طول", "en": "Constantly tired"},
+    "sym_blurred_vision": {"ar": "زغللة في النظر", "en": "Blurred vision"},
+    "sym_slow_healing": {"ar": "الجروح بتاخد وقت طويل تخف", "en": "Cuts and wounds heal slowly"},
+    "sym_unexplained_weight_loss": {"ar": "وزني بينزل من غير سبب", "en": "Losing weight without trying"},
+    "opt_none_sym": {"ar": "مفيش أي من دول", "en": "None of these"},
+    "q_labs": {
+        "ar": "عندك تحليل سكر حديث؟ لو متاح، النتيجة بتبقى أدق بكتير.",
+        "en": "Do you have a recent blood sugar test? If so, the estimate will be much more accurate.",
+    },
+    "opt_lab_glucose": {"ar": "عندي تحليل جلوكوز", "en": "I have a glucose test"},
+    "opt_lab_hba1c": {"ar": "عندي السكر التراكمي HbA1c", "en": "I have an HbA1c test"},
+    "opt_lab_both": {"ar": "عندي الاتنين", "en": "I have both"},
+    "opt_lab_none": {"ar": "معنديش تحاليل", "en": "I have no tests"},
+    "q_glucose": {
+        "ar": "نتيجة الجلوكوز كام؟ (mg/dL، أو mmol/L وأنا أحوّلها)",
+        "en": "What was your glucose result? (mg/dL, or mmol/L and I'll convert it)",
+    },
+    "ph_glucose": {"ar": "مثال: 110", "en": "e.g. 110"},
+    "q_hba1c": {"ar": "نتيجة السكر التراكمي HbA1c كام (%)؟", "en": "What was your HbA1c result (%)?"},
+    "ph_hba1c": {"ar": "مثال: 5.6", "en": "e.g. 5.6"},
+    "q_confirm_head": {"ar": "ده اللي فهمته منك:", "en": "Here's what I understood:"},
+    "q_confirm_tail": {"ar": "صح كده؟", "en": "Is that right?"},
+
+    # ------------------------------------------------------------------ summary
+    "val_Male": {"ar": "ذكر", "en": "male"},
+    "val_Female": {"ar": "أنثى", "en": "female"},
+    "val_Low": {"ar": "قليل", "en": "low"},
+    "val_Moderate": {"ar": "متوسط", "en": "moderate"},
+    "val_High": {"ar": "عالي", "en": "high"},
+    "val_Never": {"ar": "غير مدخن", "en": "non-smoker"},
+    "val_Former": {"ar": "مدخن سابق", "en": "former smoker"},
+    "val_Current": {"ar": "مدخن حالياً", "en": "current smoker"},
+    "val_yes": {"ar": "نعم", "en": "yes"},
+    "val_no": {"ar": "لا", "en": "no"},
+    "estimated": {"ar": " (تقديري)", "en": " (estimated)"},
+    "sum_basic": {"ar": "• السن: {age} | النوع: {gender}", "en": "• Age: {age} | Sex: {gender}"},
+    "sum_body": {
+        "ar": "• الطول: {h:g} سم | الوزن: {w:g} كجم | BMI: {bmi:g}",
+        "en": "• Height: {h:g} cm | Weight: {w:g} kg | BMI: {bmi:g}",
+    },
+    "sum_bp": {"ar": "• الضغط: {s}/{d}{est}", "en": "• Blood pressure: {s}/{d}{est}"},
+    "sum_life": {"ar": "• النشاط: {act} | التدخين: {smoke}", "en": "• Activity: {act} | Smoking: {smoke}"},
+    "sum_family": {"ar": "• تاريخ عائلي للسكر: {v}{est}", "en": "• Family history of diabetes: {v}{est}"},
+    "sum_preg": {"ar": "• حامل: {v}", "en": "• Pregnant: {v}"},
+    "sum_symptoms": {"ar": "• الأعراض: {v}", "en": "• Symptoms: {v}"},
+    "none_listed": {"ar": "لا يوجد", "en": "none"},
+    "sum_glucose": {"ar": "• الجلوكوز: {v:g} mg/dL", "en": "• Glucose: {v:g} mg/dL"},
+    "sum_hba1c": {"ar": "• HbA1c: {v:g}%", "en": "• HbA1c: {v:g}%"},
+    "sum_nolabs": {
+        "ar": "• التحاليل: غير متاحة (النتيجة هتبقى أقل دقة)",
+        "en": "• Lab tests: not available (the estimate will be less accurate)",
+    },
+    "list_sep": {"ar": "، ", "en": ", "},
+
+    # ------------------------------------------------------------------ validation errors / notes
+    "err_age_num": {"ar": "اكتب سنك بالأرقام من فضلك، مثلاً 35.", "en": "Please type your age as a number, e.g. 35."},
+    "err_age_minor": {
+        "ar": "الأداة دي مصممة للبالغين (18 سنة فأكتر)، ومينفعش تُستخدم للأطفال. اسأل دكتور الأطفال.",
+        "en": "This tool is designed for adults (18+) and shouldn't be used for children. Please ask a pediatrician.",
+    },
+    "err_age_max": {
+        "ar": "الموديل متدرّب على أعمار لحد 90 سنة. لو سنك أكبر، التقدير مش هيبقى موثوق؛ اكتب 90 لو حابب تكمل.",
+        "en": "The model was trained on ages up to 90. If you're older the estimate won't be reliable; type 90 if you want to continue anyway.",
+    },
+    "err_height_num": {"ar": "اكتب طولك بالأرقام، مثلاً 170 (سم).", "en": "Please type your height as a number, e.g. 170 (cm)."},
+    "err_height_range": {
+        "ar": "الطول لازم يكون بين 120 و 230 سم. اتأكد من الرقم من فضلك.",
+        "en": "Height must be between 120 and 230 cm. Please double-check the number.",
+    },
+    "err_weight_num": {"ar": "اكتب وزنك بالأرقام، مثلاً 75 (كجم).", "en": "Please type your weight as a number, e.g. 75 (kg)."},
+    "err_weight_range": {
+        "ar": "الوزن لازم يكون بين 30 و 250 كجم. لو بالرطل حوّله للكيلو (الكيلو = 2.2 رطل).",
+        "en": "Weight must be between 30 and 250 kg. If it's in pounds, convert to kg (1 kg = 2.2 lb).",
+    },
+    "err_bp_fmt": {
+        "ar": "اكتب الضغط بالشكل ده: 120/80 (الرقم الكبير الأول).",
+        "en": "Please write blood pressure like this: 120/80 (the higher number first).",
+    },
+    "err_bp_range": {
+        "ar": "الأرقام دي مش منطقية لضغط الدم. اتأكد منها (مثلاً 120/80).",
+        "en": "Those numbers don't look right for blood pressure. Please check them (e.g. 120/80).",
+    },
+    "err_bp_order": {
+        "ar": "الضغط الانقباضي (الكبير) لازم يكون أكبر من الانبساطي (الصغير). مثال: 120/80.",
+        "en": "The systolic (higher) number must be larger than the diastolic (lower) one. Example: 120/80.",
+    },
+    "err_glucose_num": {"ar": "اكتب نتيجة الجلوكوز بالأرقام، مثلاً 110.", "en": "Please type your glucose result as a number, e.g. 110."},
+    "err_glucose_range": {
+        "ar": "الرقم ده مش منطقي لجلوكوز الدم (من 40 لـ 600 mg/dL). اتأكد منه.",
+        "en": "That number isn't plausible for blood glucose (40 to 600 mg/dL). Please check it.",
+    },
+    "err_hba1c_num": {"ar": "اكتب نتيجة HbA1c بالأرقام، مثلاً 5.6.", "en": "Please type your HbA1c result as a number, e.g. 5.6."},
+    "err_hba1c_range": {
+        "ar": "الرقم ده مش منطقي لـ HbA1c (من 3 لـ 18%). اتأكد منه.",
+        "en": "That number isn't plausible for HbA1c (3 to 18%). Please check it.",
+    },
+    "note_bp_assumed": {
+        "ar": "تمام، هستخدم ضغط تقريبي {s}/{d}.",
+        "en": "OK, I'll use an approximate blood pressure of {s}/{d}.",
+    },
+    "note_family_assumed": {"ar": "تمام، هعتبره لا في التقدير ده.", "en": "OK, I'll treat that as \"no\" for this estimate."},
+    "note_mmol": {
+        "ar": "افترضت إن الرقم بـ mmol/L وحوّلته لـ {v} mg/dL.",
+        "en": "I assumed that was mmol/L and converted it to {v} mg/dL.",
+    },
+
+    # ------------------------------------------------------------------ result
+    "level_low": {"ar": "خطر منخفض", "en": "Low risk"},
+    "level_medium": {"ar": "خطر متوسط", "en": "Medium risk"},
+    "level_high": {"ar": "خطر مرتفع", "en": "High risk"},
+    "mode_with_labs": {
+        "ar": "التقدير ده اتحسب باستخدام نتيجة تحليل السكر اللي دخلتها، فهو أدق.",
+        "en": "This estimate used the blood sugar test result you entered, so it's more accurate.",
+    },
+    "mode_no_labs": {
+        "ar": "التقدير ده اتحسب من غير تحاليل، فهو أقل دقة بكتير. تحليل جلوكوز أو HbA1c بيدّي صورة أوضح.",
+        "en": "This estimate was made without lab tests, so it's much less accurate. A glucose or HbA1c test gives a clearer picture.",
+    },
+    "h_factors": {"ar": "أكتر العوامل اللي رفعت التقدير", "en": "Main factors that raised the estimate"},
+    "h_tips": {"ar": "نصايح عامة", "en": "General tips"},
+
+    # ------------------------------------------------------------------ tips
+    "tip_high_labs": {
+        "ar": "راجع دكتور في أقرب وقت لعمل تحاليل تأكيدية (جلوكوز صايم و HbA1c). النتيجة دي مش تشخيص.",
+        "en": "See a doctor soon for confirmatory tests (fasting glucose and HbA1c). This result is not a diagnosis.",
+    },
+    "tip_high_nolabs": {
+        "ar": "عوامل الخطر عندك أعلى من المتوسط. اعمل تحليل جلوكوز صايم و HbA1c وراجع دكتور لتأكيد الوضع. النتيجة دي مش تشخيص.",
+        "en": "Your risk factors are above average. Get a fasting glucose and HbA1c test and see a doctor to confirm. This result is not a diagnosis.",
+    },
+    "tip_medium": {
+        "ar": "يفضّل تعمل تحليل جلوكوز صايم أو HbA1c، وتتابع مع دكتور لو حابب تتأكد.",
+        "en": "It's worth getting a fasting glucose or HbA1c test, and following up with a doctor if you want to be sure.",
+    },
+    "tip_nolabs_low": {
+        "ar": "لو معملتش تحليل سكر من فترة، اعمل واحد. ده أدق من أي تقدير بدون تحاليل.",
+        "en": "If you haven't had a blood sugar test in a while, get one. It's more accurate than any estimate made without labs.",
+    },
+    "tip_bmi30": {
+        "ar": "الـ BMI عندك 30 أو أكتر. نزول 5–7% من الوزن مع نشاط منتظم بيقلل خطر السكر بشكل واضح حسب الدراسات.",
+        "en": "Your BMI is 30 or higher. Studies show that losing 5–7% of body weight with regular activity clearly lowers diabetes risk.",
+    },
+    "tip_bmi25": {
+        "ar": "الـ BMI عندك في نطاق زيادة الوزن. الحفاظ على وزن صحي بيساعد في تقليل خطر السكر.",
+        "en": "Your BMI is in the overweight range. Keeping a healthy weight helps lower diabetes risk.",
+    },
+    "tip_act_low": {
+        "ar": "حاول توصل لـ 150 دقيقة نشاط متوسط في الأسبوع (مشي سريع مثلاً)، وابدأ بالتدريج.",
+        "en": "Aim for 150 minutes of moderate activity a week (brisk walking, for example), and build up gradually.",
+    },
+    "tip_smoke": {
+        "ar": "التدخين بيزوّد خطر السكر ومضاعفاته. الإقلاع من أفضل الخطوات، وممكن دكتور يساعدك في خطة.",
+        "en": "Smoking raises diabetes risk and complications. Quitting is one of the best steps, and a doctor can help you make a plan.",
+    },
+    "tip_bp": {
+        "ar": "ضغطك أعلى من المعدل المثالي (أقل من 130/80). تابعه مع دكتور.",
+        "en": "Your blood pressure is above the ideal range (below 130/80). Follow it up with a doctor.",
+    },
+    "tip_family": {
+        "ar": "التاريخ العائلي بيزوّد الاحتمال، فالفحص الدوري (مرة في السنة تقريباً) فكرة كويسة.",
+        "en": "A family history raises the likelihood, so regular check-ups (about once a year) are a good idea.",
+    },
+    "tip_nutrition": {
+        "ar": "تغذية: قلل المشروبات السكرية والعصاير المحلاة، وزوّد الخضار والألياف والحبوب الكاملة والبروتين، وخف الحلويات والمخبوزات البيضاء.",
+        "en": "Nutrition: cut back on sugary drinks and sweetened juices, eat more vegetables, fibre, whole grains and protein, and go easy on sweets and white bread/pastries.",
+    },
+
+    # ------------------------------------------------------------------ lab flags
+    "flag_g300": {
+        "ar": "🚨 الجلوكوز اللي دخلته مرتفع جداً (300 أو أكتر). كلّم دكتور أو روح طوارئ النهاردة، خصوصاً لو عندك أعراض.",
+        "en": "🚨 The glucose value you entered is very high (300 or more). Contact a doctor or go to the ER today, especially if you have symptoms.",
+    },
+    "flag_g200": {
+        "ar": "قيمة الجلوكوز (200 أو أكتر) في النطاق المرتبط بالسكري. راجع دكتور لتأكيد التحليل.",
+        "en": "Your glucose (200 or more) is in the range associated with diabetes. See a doctor to confirm the test.",
+    },
+    "flag_g126": {
+        "ar": "لو الجلوكوز ده كان صايم، فـ 126 أو أكتر في النطاق المرتبط بالسكري. راجع دكتور لتأكيده.",
+        "en": "If this glucose was a fasting value, 126 or more is in the diabetes range. See a doctor to confirm.",
+    },
+    "flag_g100": {
+        "ar": "لو الجلوكوز ده كان صايم، فـ 100–125 في نطاق ما قبل السكري. يستاهل متابعة.",
+        "en": "If this glucose was a fasting value, 100–125 is in the prediabetes range. Worth monitoring.",
+    },
+    "flag_g54": {
+        "ar": "🚨 الجلوكوز اللي دخلته منخفض جداً (أقل من 54). لو عندك دوخة أو تعرّق أو تشوش، اطلب مساعدة طبية فوراً.",
+        "en": "🚨 The glucose value you entered is very low (below 54). If you feel dizzy, sweaty or confused, get medical help immediately.",
+    },
+    "flag_a65": {
+        "ar": "قيمة HbA1c (6.5% أو أكتر) في النطاق المرتبط بالسكري. راجع دكتور لتأكيدها.",
+        "en": "Your HbA1c (6.5% or more) is in the range associated with diabetes. See a doctor to confirm.",
+    },
+    "flag_a57": {
+        "ar": "قيمة HbA1c (5.7–6.4%) في نطاق ما قبل السكري. يستاهل متابعة وتعديل نمط الحياة.",
+        "en": "Your HbA1c (5.7–6.4%) is in the prediabetes range. Worth monitoring and adjusting lifestyle.",
+    },
+}
+S.update({
+    # ------------------------------------------------------------------ consent / intended use
+    "consent_text": {
+        "ar": "قبل ما نبدأ: هسألك عن بيانات صحية (السن، الوزن، الضغط، أعراض، وتحاليل لو متاحة) عشان أحسب تقدير مبدئي.\n"
+              "• إجاباتك بتتعالج في الجلسة دي بس، ومبتتخزنش على السيرفر، وبتتمسح بعد {min} دقيقة من عدم النشاط أو لما تبدأ من جديد.\n"
+              "• الأداة تجريبية ومش بديل عن الدكتور.\n"
+              "التفاصيل في صفحة الخصوصية أسفل الشاشة. موافق نكمل؟",
+        "en": "Before we start: I'll ask about your health (age, weight, blood pressure, symptoms, and lab results if you have them) "
+              "to compute a rough estimate.\n"
+              "• Your answers are processed in this session only, aren't stored on the server, and are erased after {min} minutes "
+              "of inactivity or when you start over.\n"
+              "• This tool is experimental and not a substitute for a doctor.\n"
+              "Details are in the Privacy page at the bottom of the screen. Do you agree to continue?",
+    },
+    "opt_agree": {"ar": "موافق، نكمل", "en": "I agree, continue"},
+    "opt_decline": {"ar": "مش موافق", "en": "I don't agree"},
+    "declined": {
+        "ar": "مفيش مشكلة، ومفيش أي بيانات اتسجلت. تقدر تبدأ من جديد في أي وقت أو تسألني أسئلة عامة عن السكر.",
+        "en": "No problem, and nothing was recorded. You can start over any time or ask me general questions about diabetes.",
+    },
+    "q_known_dx": {
+        "ar": "هل اتشخّصت قبل كده بالسكري (نوع 1 أو نوع 2 أو سكر الحمل)؟",
+        "en": "Have you ever been diagnosed with diabetes (type 1, type 2 or gestational)?",
+    },
+    "known_dx_stop": {
+        "ar": "الأداة دي مخصصة للفحص المبدئي لناس معندهمش تشخيص سكر، فمش هتدّي تقدير مناسب لحالتك. "
+              "لو عندك تشخيص، المتابعة بتكون مع فريقك الطبي. تقدر تسألني أسئلة عامة.",
+        "en": "This tool is for early screening of people without a diabetes diagnosis, so it can't give a suitable estimate for you. "
+              "If you've been diagnosed, follow up with your care team. You can still ask me general questions.",
+    },
+    "restarted": {"ar": "تمام، نبدأ تقدير جديد.", "en": "OK, let's start a new estimate."},
+
+    # ------------------------------------------------------------------ result extras
+    "scale_low": {"ar": "منخفض", "en": "Low"},
+    "scale_medium": {"ar": "متوسط", "en": "Medium"},
+    "scale_high": {"ar": "مرتفع", "en": "High"},
+    "level_desc_low": {
+        "ar": "اللي دخلته مش بيشير لاحتمال مرتفع، بس ده مش بيستبعد السكر تماماً.",
+        "en": "What you entered doesn't point to an elevated chance, but that doesn't completely rule diabetes out.",
+    },
+    "level_desc_medium": {
+        "ar": "في مؤشرات تستاهل الانتباه والمتابعة.",
+        "en": "Some indicators deserve attention and follow-up.",
+    },
+    "level_desc_high_with_labs": {
+        "ar": "المؤشرات بتشير لاحتمال مرتفع لوجود ارتفاع في السكر. التأكيد بيتم عند الدكتور.",
+        "en": "The indicators point to a high chance of elevated blood sugar. Confirmation has to come from a doctor.",
+    },
+    "level_desc_high_no_labs": {
+        "ar": "عوامل الخطر عندك أعلى من المتوسط. ده مش معناه إنك مصاب، وتحليل السكر هو اللي بيحسم.",
+        "en": "Your risk factors are above average. That doesn't mean you have diabetes; a blood sugar test is what settles it.",
+    },
+    "about_title": {"ar": "عن التقدير ده", "en": "About this estimate"},
+    "about_with_labs": {
+        "ar": "الموديل متدرّب على بيانات اصطناعية. على بيانات الاختبار الاصطناعية دقته (ROC-AUC) حوالي {auc}، "
+              "وده مش معناه نفس الدقة على ناس حقيقيين. التفاصيل الكاملة في صفحة \"عن الموديل\".",
+        "en": "The model was trained on synthetic data. On synthetic test data its accuracy (ROC-AUC) is about {auc}, "
+              "which does not mean the same accuracy on real people. Full details are on the \"About the model\" page.",
+    },
+    "about_no_labs": {
+        "ar": "الموديل متدرّب على بيانات اصطناعية، ومن غير تحاليل دقته (ROC-AUC) حوالي {auc} بس على بيانات الاختبار "
+              "الاصطناعية، يعني أقل بكتير من وجود تحليل. التفاصيل الكاملة في صفحة \"عن الموديل\".",
+        "en": "The model was trained on synthetic data, and without lab tests its accuracy (ROC-AUC) is only about {auc} on synthetic "
+              "test data, much lower than when a lab result is available. Full details are on the \"About the model\" page.",
+    },
+
+    # ------------------------------------------------------------------ UI chrome (served to the browser)
+    "ui_title": {"ar": "GlucoCare | تقدير مخاطر السكر", "en": "GlucoCare | Diabetes risk estimate"},
+    "ui_tagline": {"ar": "تقدير تجريبي بالذكاء الاصطناعي، مش تشخيص طبي", "en": "Experimental AI estimate, not a medical diagnosis"},
+    "ui_send": {"ar": "إرسال", "en": "Send"},
+    "ui_confirm": {"ar": "تأكيد الاختيار", "en": "Confirm selection"},
+    "ui_placeholder": {"ar": "اكتب هنا...", "en": "Type here..."},
+    "ui_lang_toggle": {"ar": "English", "en": "عربي"},
+    "ui_lang_aria": {"ar": "Switch to English", "en": "التبديل إلى العربية"},
+    "ui_start_over": {"ar": "ابدأ من جديد", "en": "Start over"},
+    "ui_privacy": {"ar": "الخصوصية", "en": "Privacy"},
+    "ui_about": {"ar": "عن الموديل", "en": "About the model"},
+    "ui_skip": {"ar": "تخطي للمحتوى", "en": "Skip to content"},
+    "ui_print": {"ar": "طباعة / حفظ PDF", "en": "Print / Save as PDF"},
+    "ui_progress": {"ar": "تقدم التقدير", "en": "Estimate progress"},
+    "ui_scale": {"ar": "مقياس الخطر", "en": "Risk scale"},
+    "ui_chat_label": {"ar": "المحادثة", "en": "Conversation"},
+    "ui_options_label": {"ar": "اختيارات سريعة", "en": "Quick replies"},
+    "ui_message_label": {"ar": "رسالتك", "en": "Your message"},
+    "ui_footer": {
+        "ar": "أداة تجريبية، مش بديل عن الدكتور. في الطوارئ اتصل بالإسعاف (123 في مصر).",
+        "en": "Experimental tool, not a substitute for a doctor. In an emergency call your local emergency number (123 in Egypt).",
+    },
+    "ui_typing": {"ar": "جاري الكتابة", "en": "Typing"},
+    "ui_conn_err": {"ar": "حصلت مشكلة في الاتصال. جرّب تاني.", "en": "Connection problem. Please try again."},
+    "ui_start_err": {"ar": "مقدرتش أبدأ المحادثة.", "en": "Couldn't start the chat."},
+    "ui_rate_err": {"ar": "الطلبات كتير أوي. استنى شوية وجرّب تاني.", "en": "Too many requests. Please wait a moment and try again."},
+    "ui_server_err": {"ar": "حصلت مشكلة عندنا. جرّب تاني بعد شوية.", "en": "Something went wrong on our side. Please try again shortly."},
+    "ui_cookie_err": {
+        "ar": "المتصفح مش بيحتفظ بكوكي الجلسة، فمقدرش أكمّل المحادثة. فعّل الكوكيز للموقع ده (ومحتاج HTTPS أو localhost) وجرّب تاني.",
+        "en": "Your browser isn't keeping the session cookie, so I can't continue the conversation. Enable cookies for this site (it needs HTTPS or localhost) and try again.",
+    },
+    "ui_session_expired": {"ar": "الجلسة انتهت، فبدأنا من جديد.", "en": "Your session expired, so we started over."},
+})
+
+
+def norm_lang(lang) -> str:
+    return lang if lang in LANGS else DEFAULT_LANG
+
+
+def t(lang: str, key: str, **kw) -> str:
+    s = S[key][norm_lang(lang)]
+    return s.format(**kw) if kw else s
+
+
+_AR_LETTERS = re.compile("[\u0600-\u06FF]")
+_LATIN_LETTERS = re.compile("[A-Za-z]")
+
+
+def text_lang(text: str, fallback: str) -> str:
+    """Language of a free-text message: Arabic script -> ar, Latin letters -> en, else fallback."""
+    if _AR_LETTERS.search(text):
+        return "ar"
+    if _LATIN_LETTERS.search(text):
+        return "en"
+    return norm_lang(fallback)

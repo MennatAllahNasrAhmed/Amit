@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}{{ ui[lang].about }} | GlucoCare{% endblock %}
+{% block body %}
+<div class="shell doc">
+  {% include "_header.html" %}
+  <main id="main" class="doc-body" tabindex="-1">
+  {% if lang == 'ar' %}
+    <h1>عن الموديل</h1>
+    <p class="lead">GlucoCare بيقدّر <strong>احتمال وجود ارتفاع في السكر حالياً</strong> عند بالغين (18–90 سنة) معندهمش تشخيص سكر. الناتج مستوى خطر (منخفض / متوسط / مرتفع) مش تشخيص.</p>
+    <div class="callout warn" role="note">الموديل متدرّب على <strong>بيانات اصطناعية</strong>. الأرقام تحت بتقيس مدى تعلّمه لقواعد الداتا مش أداءه على مرضى حقيقيين.</div>
+    <h2>إزاي بيشتغل؟</h2>
+    <ul>
+      <li>موديلين XGBoost معايَرين: واحد <strong>مع تحاليل</strong> (جلوكوز و/أو HbA1c) وواحد <strong>من غير تحاليل</strong>.</li>
+      <li>القيمة الناقصة بتفضل ناقصة ومبتتملاش بمتوسط وهمي.</li>
+      <li>مستوى الخطر بيتحدد بحدود اتحسبت على بيانات التدريب بس.</li>
+    </ul>
+    <h2>الأداء على بيانات الاختبار الاصطناعية</h2>
+  {% else %}
+    <h1>About the model</h1>
+    <p class="lead">GlucoCare estimates the <strong>chance that an adult (18–90) without a diabetes diagnosis currently has elevated blood sugar</strong>. The output is a risk band (low / medium / high), not a diagnosis.</p>
+    <div class="callout warn" role="note">The model was trained on <strong>synthetic data</strong>. The numbers below show how well it learned the dataset's rules, not how it would perform on real patients.</div>
+    <h2>How it works</h2>
+    <ul>
+      <li>Two calibrated XGBoost models: one <strong>with lab tests</strong> (glucose and/or HbA1c) and one <strong>without</strong>.</li>
+      <li>Missing values stay missing; they aren't filled with an artificial average.</li>
+      <li>Risk-band cut-offs were chosen on training data only.</li>
+    </ul>
+    <h2>Performance on the synthetic test split</h2>
+  {% endif %}
+    <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th scope="col">{{ 'الوضع' if lang == 'ar' else 'Mode' }}</th><th scope="col">ROC-AUC</th><th scope="col">PR-AUC</th>
+        <th scope="col">Brier</th><th scope="col">n</th>
+      </tr></thead>
+      <tbody>
+        <tr><th scope="row">{{ 'مع تحاليل' if lang == 'ar' else 'With lab tests' }}</th><td>{{ m.with_labs.roc_auc }}</td><td>{{ m.with_labs.pr_auc }}</td><td>{{ m.with_labs.brier }}</td><td>{{ m.with_labs.n_test }}</td></tr>
+        <tr><th scope="row">{{ 'من غير تحاليل' if lang == 'ar' else 'Without lab tests' }}</th><td>{{ m.no_labs.roc_auc }}</td><td>{{ m.no_labs.pr_auc }}</td><td>{{ m.no_labs.brier }}</td><td>{{ m.no_labs.n_test }}</td></tr>
+      </tbody>
+    </table>
+    </div>
+  {% if lang == 'ar' %}
+    <h2>حدود مهمة</h2>
+    <ul>
+      <li>من غير تحاليل الدقة أقل بكتير، وفئة "مرتفع" معناها عوامل خطر أعلى من المتوسط مش إنك غالباً مصاب.</li>
+      <li>الأعراض إشارتها ضعيفة جداً في الداتا دي، فمتتفسّرش بشكل مبالغ فيه.</li>
+      <li>مش مناسب للأطفال، ولا لمرضى السكر المشخّصين، ولا لسكر الحمل.</li>
+      <li>مش جهاز طبي، ومش بديل عن الدكتور.</li>
+    </ul>
+    <p class="muted">النسخة: {{ version }} | تدريب: {{ manifest.trained_on }} | بصمة الموديل: {{ manifest.sha256[:12] }}. تفاصيل أكتر (بما فيها الأداء حسب النوع والسن) في ملف <code>docs/MODEL_CARD.md</code>.</p>
+  {% else %}
+    <h2>Important limits</h2>
+    <ul>
+      <li>Without labs accuracy is much lower, and a "high" band means above-average risk factors, not that you probably have diabetes.</li>
+      <li>Symptoms carry almost no signal in this dataset, so don't over-interpret them.</li>
+      <li>Not suitable for children, people already diagnosed with diabetes, or gestational diabetes.</li>
+      <li>Not a medical device and not a substitute for a doctor.</li>
+    </ul>
+    <p class="muted">Version {{ version }} | trained {{ manifest.trained_on }} | model fingerprint {{ manifest.sha256[:12] }}. More detail, including performance by sex and age, is in <code>docs/MODEL_CARD.md</code>.</p>
+  {% endif %}
+  </main>
+  {% include "_footer.html" %}
+</div>
+{% endblock %}

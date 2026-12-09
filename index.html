@@ -1,0 +1,607 @@
+"""GlucoCare chat engine (Arabic + English).
+
+Rule-based slot filling that works fully offline. All validation lives here, in code,
+not in a prompt. Parsers understand both languages regardless of the UI language.
+An optional LLM (llm.py) is only used to answer free-text questions about diabetes
+when a parser cannot understand a message.
+
+State is a small JSON-serialisable dict kept in an encrypted cookie (see sessions.py):
+    {"lang": "ar"|"en", "step": str, "consent": bool, "known_dx": 0|1, "data": {...},
+     "labs_choice": str|None, "assumed": [...]}
+
+Every reply is {"messages": [{"text", "lang", "kind"}], "options", "multi", "input", "step", "progress",
+"lang", "result", "emergency"} where kind is one of: info | question | note | error | emergency.
+"""
+import re
+
+from . import guidance, knowledge_base, llm
+from .i18n import DEFAULT_LANG, norm_lang, t, text_lang
+from .ml import SYMPTOMS, feature_name
+
+# --------------------------------------------------------------------------- text utils
+_AR_DIGITS = {ord(a): b for a, b in zip("٠١٢٣٤٥٦٧٨٩", "0123456789", strict=True)}
+_AR_DIGITS.update({ord("٫"): ".", ord("٬"): ""})
+_TASHKEEL = re.compile("[\u064B-\u065F\u0670]")
+
+
+def to_ascii_digits(text: str) -> str:
+    return text.translate(_AR_DIGITS)
+
+
+def normalize(text: str) -> str:
+    t_ = _TASHKEEL.sub("", to_ascii_digits(text).lower())
+    t_ = (t_.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+            .replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي"))
+    t_ = re.sub(r"[^\w\s./]", " ", t_)
+    return re.sub(r"\s+", " ", t_).strip()
+
+
+def numbers(text: str) -> list:
+    return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", to_ascii_digits(text))]
+
+
+def has_any(norm: str, words) -> bool:
+    return any(normalize(w) in norm for w in words)
+
+
+def tokens(norm: str) -> set:
+    return set(norm.split())
+
+
+# --------------------------------------------------------------------------- keyword tables
+EMERGENCY_WORDS = [
+    # Arabic
+    "قيء", "ترجيع", "بترجع", "ارجع", "مش قادر اتنفس", "مش قادره اتنفس", "صعوبه في التنفس",
+    "ضيق تنفس", "ضيق في التنفس", "تنفس سريع", "اغماء", "اغمي عليا", "غيبوبه", "فقدان الوعي",
+    "فقدت الوعي", "تشوش", "مش واعي", "تشنج", "الم في الصدر", "وجع في صدري", "وجع في الصدر",
+    # English
+    "vomiting", "throwing up", "can't breathe", "cant breathe", "cannot breathe", "trouble breathing",
+    "short of breath", "shortness of breath", "fainted", "passed out", "unconscious", "disoriented",
+    "mental confusion", "very confused", "seizure", "chest pain",
+]
+
+SYMPTOM_KEYWORDS = {
+    "frequent_urination": ["تبول", "الحمام كتير", "اروح الحمام", "بدخل الحمام",
+                           "urinat", "toilet", "bathroom"],
+    "excessive_thirst": ["عطش", "عطشان", "ميه كتير", "مويه كتير", "thirst"],
+    "fatigue": ["تعب", "ارهاق", "اجهاد", "خمول", "مرهق", "tired", "fatigue", "exhaust"],
+    "blurred_vision": ["زغلل", "زغلله", "النظر", "الرؤيه", "blurr", "eyesight"],
+    "slow_healing": ["جرح", "جروح", "التئام", "slow heal", "wounds", "sores", "cuts heal"],
+    "unexplained_weight_loss": ["نزول وزن", "وزني بينزل", "وزني نزل", "خسيت", "فقدان وزن",
+                                "weight loss", "losing weight", "lost weight"],
+}
+
+UNKNOWN_WORDS = ["مش عارف", "معرفش", "مش فاكر", "ما اعرف", "dont know", "don't know", "do not know",
+                 "unknown", "not sure", "idk", "no idea"]
+
+FAQ = [
+    (["hba1c", "a1c", "التراكمي", "السكر التراكمي", "glycated"], {
+        "ar": "السكر التراكمي (HbA1c) تحليل بيعبّر عن متوسط مستوى السكر في الدم خلال آخر 2–3 شهور تقريباً، "
+              "ومش لازم صيام. القيمة 6.5% أو أكتر بتكون في نطاق السكري، ومن 5.7 لـ 6.4% في نطاق ما قبل السكري. "
+              "التشخيص النهائي بيقرره الدكتور.",
+        "en": "HbA1c reflects your average blood sugar over roughly the last 2–3 months, and doesn't require fasting. "
+              "6.5% or higher is in the diabetes range, and 5.7–6.4% is in the prediabetes range. "
+              "Only a doctor can make the final diagnosis."}),
+    (["صايم", "صيام", "عشوائي", "fasting", "random glucose", "random blood"], {
+        "ar": "الجلوكوز الصايم بيتقاس بعد صيام 8 ساعات على الأقل، والعشوائي في أي وقت. "
+              "الصايم 126 mg/dL أو أكتر بيكون في نطاق السكري، والعشوائي 200 أو أكتر مع أعراض كمان بيكون في النطاق ده.",
+        "en": "Fasting glucose is measured after at least 8 hours without food; a random glucose can be taken any time. "
+              "A fasting value of 126 mg/dL or more is in the diabetes range, as is a random value of 200 or more with symptoms."}),
+    (["اعراض السكر", "اعراض", "علامات", "symptoms", "signs of"], {
+        "ar": "من الأعراض الشائعة لارتفاع السكر: كثرة التبول، عطش شديد، تعب، زغللة، بطء التئام الجروح، ونزول وزن "
+              "من غير سبب. وجودها مش معناه إنك مصاب، وغيابها مش معناه إنك سليم، والتحليل هو اللي بيحسم.",
+        "en": "Common symptoms of high blood sugar include frequent urination, intense thirst, tiredness, blurred vision, "
+              "slow-healing wounds and unexplained weight loss. Having them doesn't mean you have diabetes, and not having "
+              "them doesn't rule it out. A lab test decides."}),
+    (["تشخيص", "دكتور", "طبيب", "diagnos", "doctor", "physician"], {
+        "ar": "أنا أداة تقدير تجريبية ومش بديل عن الدكتور. التشخيص بيتم بتحاليل (جلوكوز صايم أو HbA1c أو غيرهم) "
+              "وبيقرره طبيب.",
+        "en": "I'm an experimental estimation tool, not a substitute for a doctor. Diagnosis is made with lab tests "
+              "(fasting glucose, HbA1c, etc.) and decided by a physician."}),
+    (["دقه", "دقيق", "اصطناعي", "synthetic", "accurate", "accuracy"], {
+        "ar": "الموديل متدرّب على بيانات اصطناعية، فالنتايج تجريبية. وكمان الدقة من غير تحاليل أقل بكتير من "
+              "الدقة مع الجلوكوز أو HbA1c.",
+        "en": "The model was trained on synthetic data, so results are experimental. Accuracy without lab tests is also "
+              "much lower than with glucose or HbA1c."}),
+]
+
+
+def faq_answer(norm: str, lang: str):
+    product_answer = knowledge_base.lookup(norm, lang)
+    if product_answer:
+        return product_answer
+    for keys, ans in FAQ:
+        if has_any(norm, keys):
+            return ans[lang]
+    return None
+
+
+def is_emergency(norm: str) -> bool:
+    return has_any(norm, EMERGENCY_WORDS)
+
+
+# --------------------------------------------------------------------------- prompts
+def _opts(lang, pairs):
+    return [{"label": t(lang, k), "value": v} for k, v in pairs]
+
+
+def prompt_for(step: str, state: dict) -> dict:
+    """Question text + quick-reply options for a step, in the current language."""
+    L = state.get("lang", DEFAULT_LANG)
+    if step == "consent":
+        return {"text": t(L, "consent_text", min=_SESSION_MIN),
+                "options": _opts(L, [("opt_agree", "agree"), ("opt_decline", "decline")])}
+    if step == "known_dx":
+        return {"text": t(L, "q_known_dx"), "options": _opts(L, [("opt_yes", "yes"), ("opt_no", "no")])}
+    if step == "age":
+        return {"text": t(L, "q_age"), "options": [], "placeholder": t(L, "ph_age")}
+    if step == "gender":
+        return {"text": t(L, "q_gender"), "options": _opts(L, [("opt_male", "Male"), ("opt_female", "Female")])}
+    if step == "height":
+        return {"text": t(L, "q_height"), "options": [], "placeholder": t(L, "ph_height")}
+    if step == "weight":
+        return {"text": t(L, "q_weight"), "options": [], "placeholder": t(L, "ph_weight")}
+    if step == "bp":
+        return {"text": t(L, "q_bp"), "options": _opts(L, [("opt_unknown", "unknown")]), "placeholder": t(L, "ph_bp")}
+    if step == "activity":
+        return {"text": t(L, "q_activity"),
+                "options": _opts(L, [("opt_act_low", "Low"), ("opt_act_mod", "Moderate"), ("opt_act_high", "High")])}
+    if step == "smoking":
+        return {"text": t(L, "q_smoking"),
+                "options": _opts(L, [("opt_smoke_never", "Never"), ("opt_smoke_former", "Former"),
+                                     ("opt_smoke_current", "Current")])}
+    if step == "family":
+        return {"text": t(L, "q_family"),
+                "options": _opts(L, [("opt_yes", "yes"), ("opt_no", "no"), ("opt_unknown", "unknown")])}
+    if step == "pregnancy":
+        return {"text": t(L, "q_pregnancy"), "options": _opts(L, [("opt_yes", "yes"), ("opt_no", "no")])}
+    if step == "symptoms":
+        opts = [{"label": t(L, f"sym_{s}"), "value": s} for s in SYMPTOMS]
+        opts.append({"label": t(L, "opt_none_sym"), "value": "none", "exclusive": True})
+        return {"text": t(L, "q_symptoms"), "options": opts, "multi": True}
+    if step == "labs_choice":
+        return {"text": t(L, "q_labs"),
+                "options": _opts(L, [("opt_lab_glucose", "glucose"), ("opt_lab_hba1c", "hba1c"),
+                                     ("opt_lab_both", "both"), ("opt_lab_none", "none")])}
+    if step == "glucose":
+        return {"text": t(L, "q_glucose"), "options": [], "placeholder": t(L, "ph_glucose")}
+    if step == "hba1c":
+        return {"text": t(L, "q_hba1c"), "options": [], "placeholder": t(L, "ph_hba1c")}
+    if step == "confirm":
+        return {"text": f"{t(L, 'q_confirm_head')}\n{summary(state)}\n\n{t(L, 'q_confirm_tail')}",
+                "options": _opts(L, [("opt_calc", "yes"), ("opt_restart", "restart")])}
+    return {"text": "", "options": _opts(L, [("opt_restart", "restart")]), "placeholder": t(L, "ph_done")}
+
+
+def summary(state: dict) -> str:
+    L = state.get("lang", DEFAULT_LANG)
+    d = state["data"]
+    est = t(L, "estimated")
+    lines = [
+        t(L, "sum_basic", age=d["age"], gender=t(L, f"val_{d['gender']}")),
+        t(L, "sum_body", h=d["height_cm"], w=d["weight_kg"], bmi=d["bmi"]),
+        t(L, "sum_bp", s=d["systolic_bp"], d=d["diastolic_bp"], est=est if "bp" in state["assumed"] else ""),
+        t(L, "sum_life", act=t(L, f"val_{d['physical_activity']}"), smoke=t(L, f"val_{d['smoking']}")),
+        t(L, "sum_family", v=t(L, "val_yes" if d["family_history"] else "val_no"),
+          est=est if "family_history" in state["assumed"] else ""),
+    ]
+    if d.get("gender") == "Female":
+        lines.append(t(L, "sum_preg", v=t(L, "val_yes" if d["pregnancy"] else "val_no")))
+    syms = [feature_name(s, L) for s in SYMPTOMS if d.get(s)]
+    lines.append(t(L, "sum_symptoms", v=t(L, "list_sep").join(syms) if syms else t(L, "none_listed")))
+    if d.get("glucose_mg_dl") is not None:
+        lines.append(t(L, "sum_glucose", v=d["glucose_mg_dl"]))
+    if d.get("hba1c_percent") is not None:
+        lines.append(t(L, "sum_hba1c", v=d["hba1c_percent"]))
+    if d.get("glucose_mg_dl") is None and d.get("hba1c_percent") is None:
+        lines.append(t(L, "sum_nolabs"))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- parsers
+# Each parser returns (ok: bool, message: str|None). On failure the message is the error text
+# (None = "didn't understand"); on success it is an optional note shown before the next question.
+
+def parse_consent(state, text, norm):
+    if (text == "decline" or norm in ("no", "لا")
+            or has_any(norm, ["مش موافق", "غير موافق", "مبوافقش", "i don t agree", "i do not agree",
+                              "disagree", "decline"])):
+        state["consent"] = False
+    elif (text == "agree" or _yes_no(norm) == 1 or norm in ("ok", "okay", "sure", "تمام")
+          or has_any(norm, ["موافق", "اوافق", "agree", "i consent"])):
+        state["consent"] = True
+    else:
+        return False, None
+    return True, None
+
+
+def parse_known_dx(state, text, norm):
+    v = _yes_no(norm)
+    if v is None:
+        return False, None
+    state["known_dx"] = v
+    return True, None
+
+
+def parse_age(state, text, norm):
+    L = state["lang"]
+    n = numbers(text)
+    if not n:
+        return False, t(L, "err_age_num")
+    age = int(n[0])
+    if age < 18:
+        return False, t(L, "err_age_minor")
+    if age > 90:
+        return False, t(L, "err_age_max")
+    state["data"]["age"] = age
+    return True, None
+
+
+def parse_gender(state, text, norm):
+    tk = tokens(norm)
+    if tk & {"female", "f", "woman", "girl", "ست"} or has_any(norm, ["انثي", "بنت", "سيده"]):
+        g = "Female"
+    elif tk & {"male", "m", "man", "boy"} or has_any(norm, ["ذكر", "راجل", "رجل", "ولد"]):
+        g = "Male"
+    else:
+        return False, None
+    state["data"]["gender"] = g
+    return True, None
+
+
+def parse_height(state, text, norm):
+    L = state["lang"]
+    n = numbers(text)
+    if not n:
+        return False, t(L, "err_height_num")
+    h = n[0]
+    if 1.0 <= h <= 2.5:   # given in metres
+        h *= 100
+    if not 120 <= h <= 230:
+        return False, t(L, "err_height_range")
+    state["data"]["height_cm"] = round(h, 1)
+    return True, None
+
+
+def parse_weight(state, text, norm):
+    L = state["lang"]
+    n = numbers(text)
+    if not n:
+        return False, t(L, "err_weight_num")
+    w = n[0]
+    if not 30 <= w <= 250:
+        return False, t(L, "err_weight_range")
+    d = state["data"]
+    d["weight_kg"] = round(w, 1)
+    d["bmi"] = round(d["weight_kg"] / (d["height_cm"] / 100) ** 2, 1)
+    return True, None
+
+
+def parse_bp(state, text, norm):
+    L = state["lang"]
+    d = state["data"]
+    if norm == "unknown" or has_any(norm, UNKNOWN_WORDS):
+        med = _medians()
+        d["systolic_bp"], d["diastolic_bp"] = int(med["systolic_bp"]), int(med["diastolic_bp"])
+        state["assumed"] += ["bp", "systolic_bp", "diastolic_bp"]
+        return True, t(L, "note_bp_assumed", s=d["systolic_bp"], d=d["diastolic_bp"])
+    n = numbers(text)
+    if len(n) < 2:
+        return False, t(L, "err_bp_fmt")
+    s, di = int(n[0]), int(n[1])
+    if not (70 <= s <= 260 and 40 <= di <= 150):
+        return False, t(L, "err_bp_range")
+    if s <= di:
+        return False, t(L, "err_bp_order")
+    d["systolic_bp"], d["diastolic_bp"] = s, di
+    return True, None
+
+
+def parse_activity(state, text, norm):
+    if text in ("Low", "Moderate", "High"):
+        v = text
+    elif has_any(norm, ["قليل", "خامل", "مفيش", "ولا", "قاعد", "low", "sedentary", "inactive", "little"]):
+        v = "Low"
+    elif has_any(norm, ["متوسط", "خفيف", "moderate", "medium", "light"]):
+        v = "Moderate"
+    elif has_any(norm, ["عالي", "كتير", "منتظم", "رياضي", "high", "active", "regular", "intense"]):
+        v = "High"
+    else:
+        return False, None
+    state["data"]["physical_activity"] = v
+    return True, None
+
+
+def parse_smoking(state, text, norm):
+    if text in ("Never", "Former", "Current"):
+        v = text
+    elif (has_any(norm, ["مبدخنش", "مش مدخن", "غير مدخن", "عمري ما", "ابدا", "never", "non smoker",
+                         "nonsmoker", "dont smoke", "don t smoke", "do not smoke"])
+          or norm in ("لا", "no")):
+        v = "Never"
+    elif has_any(norm, ["سابق", "بطلت", "كنت", "former", "quit", "used to", "stopped", "ex smoker"]):
+        v = "Former"
+    elif has_any(norm, ["بدخن", "مدخن", "ايوه", "نعم", "current", "smoke", "smoker", "yes"]):
+        v = "Current"
+    else:
+        return False, None
+    state["data"]["smoking"] = v
+    return True, None
+
+
+def _yes_no(norm):
+    tk = tokens(norm)
+    if tk & {"yes", "y", "yeah", "yep", "نعم", "ايوه", "ايوا", "اه", "اي", "1"}:
+        return 1
+    if tk & {"no", "n", "nope", "لا", "لاء", "لأ", "مفيش", "0"}:
+        return 0
+    return None
+
+
+def parse_family(state, text, norm):
+    L = state["lang"]
+    if norm == "unknown" or has_any(norm, UNKNOWN_WORDS):
+        state["data"]["family_history"] = 0
+        state["assumed"] += ["family_history"]
+        return True, t(L, "note_family_assumed")
+    v = _yes_no(norm)
+    if v is None:
+        return False, None
+    state["data"]["family_history"] = v
+    return True, None
+
+
+def parse_pregnancy(state, text, norm):
+    v = _yes_no(norm)
+    if v is None:
+        return False, None
+    state["data"]["pregnancy"] = v
+    return True, None
+
+
+def parse_symptoms(state, text, norm):
+    d = state["data"]
+    if text.startswith("sym:"):
+        chosen = [s for s in text[4:].split(",") if s in SYMPTOMS]
+    elif (text == "none" or norm in ("none", "no", "nothing", "لا", "مفيش", "ولا حاجه", "مفيش حاجه")
+          or has_any(norm, ["مفيش اعراض", "مفيش اي", "no symptoms", "none of", "nothing"])):
+        chosen = []
+    else:
+        chosen = [s for s, kws in SYMPTOM_KEYWORDS.items() if has_any(norm, kws)]
+        if not chosen:
+            return False, None
+    for s in SYMPTOMS:
+        d[s] = 1 if s in chosen else 0
+    return True, None
+
+
+def parse_labs_choice(state, text, norm):
+    negation = ["معنديش", "مفيش", "dont have", "don t have", "do not have", "no test", "none"]
+    if text in ("glucose", "hba1c", "both", "none"):
+        v = text
+    elif has_any(norm, ["الاتنين", "الاثنين", "both"]):
+        v = "both"
+    elif has_any(norm, ["تراكمي", "hba1c", "a1c"]):
+        v = "hba1c"
+    elif has_any(norm, ["جلوكوز", "سكر", "glucose", "sugar"]) and not has_any(norm, negation):
+        v = "glucose"
+    elif has_any(norm, negation) or tokens(norm) & {"no", "لا"}:
+        v = "none"
+    else:
+        return False, None
+    state["labs_choice"] = v
+    state["data"]["glucose_mg_dl"] = None
+    state["data"]["hba1c_percent"] = None
+    return True, None
+
+
+def parse_glucose(state, text, norm):
+    L = state["lang"]
+    n = numbers(text)
+    if not n:
+        return False, t(L, "err_glucose_num")
+    v, note = n[0], None
+    if 2 <= v <= 33:          # looks like mmol/L
+        v = round(v * 18.016)
+        note = t(L, "note_mmol", v=int(v))
+    if not 40 <= v <= 600:
+        return False, t(L, "err_glucose_range")
+    state["data"]["glucose_mg_dl"] = float(v)
+    return True, note
+
+
+def parse_hba1c(state, text, norm):
+    L = state["lang"]
+    n = numbers(text)
+    if not n:
+        return False, t(L, "err_hba1c_num")
+    v = n[0]
+    if not 3 <= v <= 18:
+        return False, t(L, "err_hba1c_range")
+    state["data"]["hba1c_percent"] = round(v, 1)
+    return True, None
+
+
+def parse_confirm(state, text, norm):
+    if text == "yes" or _yes_no(norm) == 1 or has_any(norm, ["احسب", "تمام", "صح", "calculate", "correct", "right"]):
+        return True, None
+    return False, None
+
+
+PARSERS = {
+    "consent": parse_consent, "known_dx": parse_known_dx,
+    "age": parse_age, "gender": parse_gender, "height": parse_height, "weight": parse_weight,
+    "bp": parse_bp, "activity": parse_activity, "smoking": parse_smoking, "family": parse_family,
+    "pregnancy": parse_pregnancy, "symptoms": parse_symptoms, "labs_choice": parse_labs_choice,
+    "glucose": parse_glucose, "hba1c": parse_hba1c, "confirm": parse_confirm,
+}
+
+STEP_ORDER = ["consent", "known_dx", "age", "gender", "height", "weight", "bp", "activity", "smoking",
+              "family", "pregnancy", "symptoms", "labs_choice", "glucose", "hba1c", "confirm"]
+
+_MEDIANS = {"systolic_bp": 119.0, "diastolic_bp": 79.0}
+_SESSION_MIN = 30
+_NUMERIC_STEPS = {"age": "numeric", "height": "decimal", "weight": "decimal", "glucose": "decimal", "hba1c": "decimal"}
+
+
+def _medians():
+    return _MEDIANS
+
+
+def configure(medians: dict = None, session_minutes: int = None):
+    if medians:
+        _MEDIANS.update({k: float(v) for k, v in medians.items()})
+    if session_minutes:
+        globals()["_SESSION_MIN"] = int(session_minutes)
+
+
+# --------------------------------------------------------------------------- engine
+def _next_step(state: dict, current: str) -> str:
+    i = STEP_ORDER.index(current)
+    for s in STEP_ORDER[i + 1:]:
+        if s == "pregnancy" and state["data"].get("gender") != "Female":
+            state["data"]["pregnancy"] = 0
+            continue
+        if s == "glucose" and state.get("labs_choice") not in ("glucose", "both"):
+            continue
+        if s == "hba1c" and state.get("labs_choice") not in ("hba1c", "both"):
+            continue
+        return s
+    return "done"
+
+
+def progress_of(step: str) -> int:
+    if step == "done":
+        return 100
+    return round(STEP_ORDER.index(step) / (len(STEP_ORDER) - 1) * 100)
+
+
+def _msg(text, kind="info", lang=None):
+    return {"text": text, "lang": lang, "kind": kind}
+
+
+def _reply(messages, step, state, extra=None):
+    """Build a reply: given messages + the prompt for `step`, with options, input hints and progress."""
+    L = state.get("lang", DEFAULT_LANG)
+    p = prompt_for(step, state)
+    msgs = [m if isinstance(m, dict) else _msg(m) for m in messages]
+    for m in msgs:
+        m["lang"] = m["lang"] or L
+    if p["text"]:
+        msgs.append(_msg(p["text"], "question", L))
+    out = {"messages": msgs, "options": p.get("options", []), "multi": p.get("multi", False),
+           "input": {"placeholder": p.get("placeholder", ""), "mode": _NUMERIC_STEPS.get(step, "text")},
+           "result": None, "emergency": False, "step": step, "progress": progress_of(step), "lang": L}
+    if extra:
+        out.update(extra)
+    return out
+
+
+class ChatEngine:
+    def __init__(self, model):
+        self.model = model
+
+    @staticmethod
+    def new_state(lang=DEFAULT_LANG) -> dict:
+        return {"lang": norm_lang(lang), "step": "consent", "consent": False, "known_dx": 0,
+                "data": {}, "labs_choice": None, "assumed": []}
+
+    def start(self, state: dict, lang=None, keep_consent: bool = False) -> dict:
+        lang = norm_lang(lang or state.get("lang"))
+        consented = bool(state.get("consent")) and keep_consent
+        state.clear()
+        state.update(self.new_state(lang))
+        if consented:                      # restart inside a consented session: skip the consent screen
+            state["consent"], state["step"] = True, "known_dx"
+            return _reply([_msg(t(lang, "restarted"))], "known_dx", state)
+        return _reply([_msg(t(lang, "welcome"))], "consent", state)
+
+    def set_lang(self, state: dict, lang) -> dict:
+        """Switch UI language mid-conversation and re-ask the current question."""
+        if not state or "step" not in state:
+            return self.start(state, lang)
+        state["lang"] = norm_lang(lang)
+        return _reply([_msg(t(state["lang"], "lang_changed"), "note")], state["step"], state)
+
+    def _answer_free_text(self, state, text, norm, msg_lang):
+        """FAQ first; the optional LLM only with consent, and it only ever sees the question text."""
+        safety = knowledge_base.safety_response(norm, msg_lang)
+        if safety is not None:
+            return safety
+        ans = faq_answer(norm, msg_lang)
+        if ans is not None:
+            return ans
+        # Decline unrelated topics in code before any third-party LLM call.
+        if not knowledge_base.is_in_scope(norm):
+            return knowledge_base.out_of_scope_message(msg_lang)
+        if state.get("consent"):
+            ans = llm.answer(text, msg_lang)
+        return ans
+
+    def handle(self, state: dict, raw: str) -> dict:
+        if not state or "step" not in state:
+            state.update(self.new_state(state.get("lang") if state else None))
+        L = state.setdefault("lang", DEFAULT_LANG)
+        text = (raw or "").strip()[:500]
+        step = state["step"]
+        if not text:
+            return _reply([_msg(t(L, "need_answer"), "note")], step, state)
+        norm = normalize(text)
+
+        if (text == "restart" or norm in ("restart", "reset")
+                or has_any(norm, ["ابدا من جديد", "من جديد", "start over", "start again"])):
+            return self.start(state, keep_consent=True)
+
+        # Free-text messages are answered in the language they were written in.
+        msg_lang = text_lang(text, L)
+
+        if is_emergency(norm):
+            return _reply([_msg(t(msg_lang, "emergency"), "emergency", msg_lang)], step, state, {"emergency": True})
+
+        if step == "done":
+            ans = self._answer_free_text(state, text, norm, msg_lang)
+            return _reply([_msg(ans, "info", msg_lang) if ans else _msg(t(L, "done_fallback"), "note")], "done", state)
+
+        ok, msg = PARSERS[step](state, text, norm)
+        if not ok:
+            ans = self._answer_free_text(state, text, norm, msg_lang)
+            if ans:
+                return _reply([_msg(ans, "info", msg_lang), _msg(t(L, "back_to_question"), "note")], step, state)
+            return _reply([_msg(msg or t(L, "misunderstood"), "error")], step, state)
+
+        notes = [_msg(msg, "note")] if msg else []
+        if step == "consent" and not state["consent"]:
+            state["step"] = "done"
+            return _reply([_msg(t(L, "declined"))], "done", state)
+        if step == "known_dx" and state["known_dx"]:
+            state["step"] = "done"
+            return _reply([_msg(t(L, "known_dx_stop"))], "done", state)
+        if step == "confirm":
+            return self._finish(state)
+        nxt = _next_step(state, step)
+        state["step"] = nxt
+        return _reply(notes, nxt, state)
+
+    # ------------------------------------------------------------------ result
+    def _finish(self, state: dict) -> dict:
+        L = state["lang"]
+        d = dict(state["data"])
+        d["_assumed_features"] = [a for a in state["assumed"] if a != "bp"]
+        pred = self.model.predict(d)
+        advice = guidance.build(d, pred, L)
+        state["step"] = "done"
+        desc_key = f"level_desc_high_{pred['mode']}" if pred["level"] == "high" else f"level_desc_{pred['level']}"
+        result = {
+            "mode": pred["mode"], "level": pred["level"],
+            "level_text": t(L, f"level_{pred['level']}"),
+            "level_desc": t(L, desc_key),
+            "mode_note": t(L, f"mode_{pred['mode']}"),
+            "scale": {k: t(L, f"scale_{k}") for k in ("low", "medium", "high")},
+            "top_factors": [feature_name(k, L) for k in pred["top_factor_keys"]],
+            "guidance": advice["tips"], "flags": advice["flags"],
+            "about": {"title": t(L, "about_title"),
+                      "text": t(L, f"about_{pred['mode']}", auc=self.model.roc_auc[pred["mode"]])},
+            "headings": {"factors": t(L, "h_factors"), "tips": t(L, "h_tips")},
+            "disclaimer": t(L, "disclaimer"),
+        }
+        return _reply([_msg(t(L, "analyzed"))], "done", state, {"result": result})

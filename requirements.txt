@@ -1,0 +1,20 @@
+# Core (notebook)
+numpy
+pandas
+scipy
+scikit-learn>=1.2
+xgboost
+matplotlib
+seaborn
+joblib
+tabulate
+jupyter
+
+# Planned (Milestones 3-4) - uncomment when the code is added
+# fastapi
+# uvicorn
+# pydantic
+# streamlit
+# mlflow
+# pytest
+# httpx

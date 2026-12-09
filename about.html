@@ -1,0 +1,63 @@
+"""General lifestyle guidance built from the user's own risk factors (Arabic / English).
+General information only: no diagnosis, no medication advice."""
+from .i18n import t
+
+
+def _lab_flags(d: dict, lang: str) -> list:
+    flags = []
+    g, a = d.get("glucose_mg_dl"), d.get("hba1c_percent")
+    if g is not None:
+        if g >= 300:
+            flags.append(t(lang, "flag_g300"))
+        elif g >= 200:
+            flags.append(t(lang, "flag_g200"))
+        elif g >= 126:
+            flags.append(t(lang, "flag_g126"))
+        elif g >= 100:
+            flags.append(t(lang, "flag_g100"))
+        elif g < 54:
+            flags.append(t(lang, "flag_g54"))
+    if a is not None:
+        if a >= 6.5:
+            flags.append(t(lang, "flag_a65"))
+        elif a >= 5.7:
+            flags.append(t(lang, "flag_a57"))
+    return flags
+
+
+def build(d: dict, pred: dict, lang: str = "ar") -> dict:
+    tips = []
+    level = pred["level"]
+    assumed = set(d.get("_assumed_features", []))
+
+    if level == "high" and pred["mode"] == "with_labs":
+        tips.append(t(lang, "tip_high_labs"))
+    elif level == "high":
+        tips.append(t(lang, "tip_high_nolabs"))
+    elif level == "medium":
+        tips.append(t(lang, "tip_medium"))
+
+    if pred["mode"] == "no_labs" and level == "low":
+        tips.append(t(lang, "tip_nolabs_low"))
+
+    bmi = d.get("bmi")
+    if bmi is not None and bmi >= 30:
+        tips.append(t(lang, "tip_bmi30"))
+    elif bmi is not None and bmi >= 25:
+        tips.append(t(lang, "tip_bmi25"))
+
+    if d.get("physical_activity") == "Low":
+        tips.append(t(lang, "tip_act_low"))
+
+    if d.get("smoking") == "Current":
+        tips.append(t(lang, "tip_smoke"))
+
+    sbp, dbp = d.get("systolic_bp"), d.get("diastolic_bp")
+    if "systolic_bp" not in assumed and sbp is not None and (sbp >= 130 or dbp >= 80):
+        tips.append(t(lang, "tip_bp"))
+
+    if d.get("family_history") and "family_history" not in assumed:
+        tips.append(t(lang, "tip_family"))
+
+    tips.append(t(lang, "tip_nutrition"))
+    return {"tips": tips[:6], "flags": _lab_flags(d, lang)}

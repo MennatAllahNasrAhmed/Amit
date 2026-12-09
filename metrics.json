@@ -1,0 +1,274 @@
+/* GlucoCare chat client.
+ * - Everything the bot says comes from the server, already translated; UI chrome strings come from #ui-data.
+ * - Never builds markup from strings: all text goes through textContent (XSS-safe, enforced by a test).
+ */
+(() => {
+  "use strict";
+
+  const UI = JSON.parse(document.getElementById("ui-data").textContent);
+  const $ = (id) => document.getElementById(id);
+  const chat = $("chat"), optionsBox = $("options"), form = $("form"), input = $("input"), sendBtn = $("send");
+  const langBtn = $("langBtn"), restartBtn = $("restartBtn"), progressEl = $("progress");
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const finePointer = window.matchMedia("(pointer: fine)").matches;
+
+  let lang = document.documentElement.lang === "en" ? "en" : "ar";
+  let busy = false;
+  let expiredStreak = 0;
+
+  const ui = (key) => (UI[lang] && UI[lang][key]) || key;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  /* ------------------------------------------------------------------ language / chrome */
+  function applyLang() {
+    const root = document.documentElement;
+    root.lang = lang;
+    root.dir = lang === "ar" ? "rtl" : "ltr";
+    document.title = ui("title");
+    document.querySelectorAll("[data-ui]").forEach((n) => { n.textContent = ui(n.dataset.ui); });
+    document.querySelectorAll("[data-ui-aria]").forEach((n) => { n.setAttribute("aria-label", ui(n.dataset.uiAria)); });
+    input.placeholder = ui("placeholder");
+    if (langBtn) {
+      const other = lang === "ar" ? "en" : "ar";
+      langBtn.lang = other;
+      langBtn.setAttribute("href", "/?lang=" + other);
+    }
+    document.cookie = "gc_lang=" + lang + "; Path=/; Max-Age=31536000; SameSite=Lax";
+  }
+
+  /* ------------------------------------------------------------------ messages */
+  function scrollDown() { chat.scrollTop = chat.scrollHeight; }
+
+  function addRow(who, msgEl) {
+    const row = el("div", "row " + who);
+    if (who === "bot") row.appendChild(el("span", "avatar", "G")).setAttribute("aria-hidden", "true");
+    row.appendChild(msgEl);
+    chat.appendChild(row);
+    scrollDown();
+    return row;
+  }
+
+  function addBot(m) {
+    const bubble = el("div", "msg " + (m.kind || "info"), m.text);
+    if (m.lang) bubble.lang = m.lang;
+    if (m.kind === "emergency") bubble.setAttribute("role", "alert");
+    addRow("bot", bubble);
+  }
+
+  function addUser(text) { addRow("user", el("div", "msg", text)); }
+
+  async function showBot(messages) {
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!reduceMotion && m.kind !== "emergency") {
+        const t = addRow("bot", el("div", "msg"));
+        t.classList.add("typing");
+        t.setAttribute("aria-hidden", "true");
+        const bubble = t.querySelector(".msg");
+        for (let d = 0; d < 3; d++) bubble.appendChild(el("span", "dot"));
+        await sleep(i === 0 ? 280 : 520);
+        t.remove();
+      }
+      addBot(m);
+    }
+  }
+
+  /* ------------------------------------------------------------------ result card */
+  function addList(parent, title, items, cls) {
+    if (!items || !items.length) return;
+    parent.appendChild(el("h4", "", title));
+    const ul = el("ul", cls || "");
+    items.forEach((t) => ul.appendChild(el("li", "", t)));
+    parent.appendChild(ul);
+  }
+
+  function addResult(r) {
+    const card = el("section", "result");
+    card.setAttribute("aria-label", r.level_text);
+    card.tabIndex = -1;
+
+    const printHead = el("div", "print-only");
+    printHead.appendChild(el("strong", "", "GlucoCare"));
+    printHead.appendChild(el("span", "", " | " + new Date().toLocaleDateString(lang === "ar" ? "ar-EG" : "en-GB")));
+    card.appendChild(printHead);
+
+    card.appendChild(el("h3", "level-" + r.level, r.level_text));
+    card.appendChild(el("p", "desc", r.level_desc));
+
+    const gauge = el("div", "gauge");
+    gauge.dataset.level = r.level;
+    gauge.setAttribute("role", "img");
+    gauge.setAttribute("aria-label", ui("scale") + ": " + r.scale[r.level]);
+    ["low", "medium", "high"].forEach((k) => gauge.appendChild(el("span", "seg seg-" + k, r.scale[k])));
+    card.appendChild(gauge);
+
+    card.appendChild(el("p", "note-line", r.mode_note));
+    (r.flags || []).forEach((f) => {
+      const d = el("div", "flag" + (f.indexOf("🚨") === 0 ? " urgent" : ""), f);
+      if (f.indexOf("🚨") === 0) d.setAttribute("role", "alert");
+      card.appendChild(d);
+    });
+    addList(card, r.headings.factors, r.top_factors, "chips-static");
+    addList(card, r.headings.tips, r.guidance);
+
+    const about = el("details", "about");
+    about.appendChild(el("summary", "", r.about.title));
+    about.appendChild(el("p", "", r.about.text));
+    card.appendChild(about);
+
+    card.appendChild(el("p", "disclaimer", r.disclaimer));
+    const actions = el("div", "actions");
+    const printBtn = el("button", "btn-ghost", ui("print"));
+    printBtn.type = "button";
+    printBtn.dataset.ui = "print";
+    printBtn.addEventListener("click", () => window.print());
+    actions.appendChild(printBtn);
+    card.appendChild(actions);
+
+    chat.appendChild(card);
+    card.scrollIntoView({ block: "start", behavior: reduceMotion ? "auto" : "smooth" });
+  }
+
+  /* ------------------------------------------------------------------ quick replies */
+  function renderOptions(opts, multi) {
+    optionsBox.replaceChildren();
+    if (!opts || !opts.length) return;
+    if (!multi) {
+      opts.forEach((o) => {
+        const b = el("button", "chip", o.label);
+        b.type = "button";
+        b.addEventListener("click", () => send(o.value, o.label));
+        optionsBox.appendChild(b);
+      });
+      return;
+    }
+    const selected = new Set();
+    const chips = [];
+    opts.forEach((o) => {
+      const b = el("button", "chip", o.label);
+      b.type = "button";
+      b.setAttribute("aria-pressed", "false");
+      b.addEventListener("click", () => {
+        if (o.exclusive) {
+          selected.clear();
+          chips.forEach((c) => c.setAttribute("aria-pressed", "false"));
+        } else {
+          selected.delete("none");
+          chips.forEach((c, i) => { if (opts[i].exclusive) c.setAttribute("aria-pressed", "false"); });
+        }
+        if (selected.has(o.value)) selected.delete(o.value); else selected.add(o.value);
+        b.setAttribute("aria-pressed", selected.has(o.value) ? "true" : "false");
+      });
+      chips.push(b);
+      optionsBox.appendChild(b);
+    });
+    const ok = el("button", "confirm", ui("confirm"));
+    ok.type = "button";
+    ok.dataset.ui = "confirm";
+    ok.addEventListener("click", () => {
+      const vals = [...selected].filter((v) => v !== "none");
+      const labels = opts.filter((o) => selected.has(o.value)).map((o) => o.label);
+      const none = opts.find((o) => o.exclusive);
+      send(vals.length ? "sym:" + vals.join(",") : "none",
+           labels.length ? labels.join(lang === "ar" ? "، " : ", ") : (none ? none.label : ""));
+    });
+    optionsBox.appendChild(ok);
+  }
+
+  /* ------------------------------------------------------------------ network */
+  async function post(url, body) {
+    let res;
+    try {
+      res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+                               body: JSON.stringify(body || {}), credentials: "same-origin" });
+    } catch (e) { throw new Error("network"); }
+    if (res.status === 429) throw new Error("rate");
+    if (res.status >= 500) throw new Error("server");
+    if (!res.ok) throw new Error("http");
+    return res.json();
+  }
+
+  function errorText(e) {
+    return ({ rate: ui("rate_err"), server: ui("server_err") })[e.message] || ui("conn_err");
+  }
+
+  function setBusy(b) {
+    busy = b;
+    chat.setAttribute("aria-busy", b ? "true" : "false");
+    input.disabled = b; sendBtn.disabled = b;
+    if (restartBtn) restartBtn.disabled = b;
+    optionsBox.querySelectorAll("button").forEach((x) => { x.disabled = b; });
+  }
+
+  async function render(res) {
+    if (res.lang && res.lang !== lang) { lang = res.lang; applyLang(); }
+    if (res.expired) {
+      expiredStreak += 1;
+      addBot({ text: ui("session_expired"), kind: "note", lang });
+      if (expiredStreak >= 2) addBot({ text: ui("cookie_err"), kind: "error", lang });   // cookie not sticking
+    } else {
+      expiredStreak = 0;
+    }
+    optionsBox.replaceChildren();
+    await showBot(res.messages);
+    if (res.result) addResult(res.result);
+    renderOptions(res.options, res.multi);
+    progressEl.value = res.progress || 0;
+    input.placeholder = (res.input && res.input.placeholder) || ui("placeholder");
+    input.inputMode = (res.input && res.input.mode) || "text";
+    if (finePointer) {
+      const first = optionsBox.querySelector("button");
+      (first && !res.result ? first : input).focus({ preventScroll: true });
+    }
+  }
+
+  async function run(fn) {
+    if (busy) return;
+    setBusy(true);
+    try { await render(await fn()); }
+    catch (e) { addBot({ text: errorText(e), kind: "error", lang }); }
+    finally { setBusy(false); }
+  }
+
+  function send(value, label) {
+    addUser(label || value);
+    input.value = "";
+    return run(() => post("/api/chat", { message: value }));
+  }
+
+  /* ------------------------------------------------------------------ wiring */
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = input.value.trim();
+    if (v) send(v);
+  });
+
+  if (restartBtn) {
+    restartBtn.addEventListener("click", () => {
+      chat.replaceChildren();
+      input.value = "";
+      run(() => post("/api/chat", { message: "restart" }));
+    });
+  }
+
+  if (langBtn) {
+    langBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      lang = lang === "ar" ? "en" : "ar";
+      applyLang();
+      run(() => post("/api/lang", { lang }));
+    });
+  }
+
+  applyLang();
+  run(() => post("/api/start", { lang })).then(() => {
+    if (chat.children.length === 0) addBot({ text: ui("start_err"), kind: "error", lang });
+  });
+})();

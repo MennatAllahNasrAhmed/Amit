@@ -1,0 +1,23 @@
+from glucocare import knowledge_base
+
+
+def test_product_help_arabic_and_english():
+    assert "ابدأ المحادثة" in knowledge_base.lookup("ازاي استخدم glucocare", "ar")
+    assert "accept the consent" in knowledge_base.lookup("how do i use glucocare", "en")
+
+
+def test_risk_result_explanation_is_non_diagnostic():
+    answer = knowledge_base.lookup("what does high risk mean", "en")
+    assert "not a diagnosis" in answer
+    assert "does not rule out" in answer
+
+
+def test_scope_guard_blocks_unrelated_topics():
+    assert not knowledge_base.is_in_scope("tell me about football")
+    assert knowledge_base.is_in_scope("what is diabetes")
+
+
+def test_diagnosis_and_medication_requests_are_refused():
+    assert "can't determine" in knowledge_base.safety_response("could i have diabetes", "en")
+    assert "can't prescribe" in knowledge_base.safety_response("can you recommend a medication", "en")
+    assert "مينفعش" in knowledge_base.safety_response("هل عندي سكر", "ar")

@@ -1,0 +1,21 @@
+<header class="top">
+  <a class="brand" href="{{ url_for('main.index') }}" aria-label="GlucoCare">
+    <svg class="logo" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" focusable="false">
+      <path d="M12 2.5c3.4 4.2 6 7.3 6 10.7a6 6 0 0 1-12 0c0-3.4 2.6-6.5 6-10.7z" fill="currentColor"/>
+      <path d="M12 10.2v5.6M9.2 13h5.6" stroke="var(--brand-ink)" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>
+    <span class="brand-text"><strong>GlucoCare</strong><small data-ui="tagline">{{ ui[lang].tagline }}</small></span>
+  </a>
+  <nav class="top-actions" aria-label="Actions">
+    {% if page == 'chat' %}
+    <button type="button" id="restartBtn" class="btn-ghost" data-ui="start_over">{{ ui[lang].start_over }}</button>
+    <a id="langBtn" class="btn-ghost" href="{{ url_for('main.index', lang=('en' if lang == 'ar' else 'ar')) }}"
+       lang="{{ 'en' if lang == 'ar' else 'ar' }}" data-ui="lang_toggle" data-ui-aria="lang_aria"
+       aria-label="{{ ui[lang].lang_aria }}">{{ ui[lang].lang_toggle }}</a>
+    {% else %}
+    <a class="btn-ghost" href="{{ url_for('main.index') }}">{{ ui[lang].start_over }}</a>
+    <a class="btn-ghost" href="?lang={{ 'en' if lang == 'ar' else 'ar' }}" lang="{{ 'en' if lang == 'ar' else 'ar' }}"
+       aria-label="{{ ui[lang].lang_aria }}">{{ ui[lang].lang_toggle }}</a>
+    {% endif %}
+  </nav>
+</header>

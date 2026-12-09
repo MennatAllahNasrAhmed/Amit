@@ -1,0 +1,95 @@
+"""Curated bilingual GlucoCare knowledge base and scope guard.
+
+This is product documentation, not a clinical reference. Medical thresholds and
+warnings in chatbot.py/guidance.py remain separately reviewed application content.
+"""
+import re
+
+_ENTRIES = [
+    ({"what is glucocare", "about glucocare", "جلوكوكير ايه", "ما هو جلوكوكير", "what is this app", "about this app"}, {
+        "ar": "GlucoCare أداة توعوية تجريبية بتجمع إجابات استبيان وبعض نتائج التحاليل الاختيارية لتعرض مستوى تقديري لعوامل مرتبطة بارتفاع سكر الدم. النتيجة ليست تشخيصًا ولا تغني عن الطبيب.",
+        "en": "GlucoCare is an experimental health-awareness tool. It collects questionnaire answers and optional lab values to show an estimate of factors associated with elevated blood sugar. It is not a diagnosis and does not replace a clinician."}),
+    ({"how to use", "how do i use", "start assessment", "start a test", "استخدم", "استخدام", "ابدأ التقييم", "ابدأ"}, {
+        "ar": "لاستخدام GlucoCare: ابدأ المحادثة، اقرأ ووافق على صفحة الموافقة، أجب عن الأسئلة بالترتيب، وأدخل بيانات التحاليل إذا كانت متاحة أو اختر عدم وجودها، ثم راجع الملخص واضغط حساب النتيجة. يمكنك إعادة التقييم من خيار Restart.",
+        "en": "To use GlucoCare: start the chat, read and accept the consent notice, answer the questions in order, enter lab values if available (or choose that you have none), review the summary, then calculate the estimate. Use Restart to begin again."}),
+    ({"what information", "which data", "what do i need", "required information", "البيانات المطلوبة", "محتاج", "مطلوب"}, {
+        "ar": "يسأل GlucoCare عن العمر والنوع والطول والوزن وضغط الدم والنشاط والتدخين والتاريخ العائلي والأعراض. وقد يطلب الجلوكوز أو HbA1c اختياريًا. التقييم مخصص للبالغين من 18 إلى 90 عامًا، وليس لمن شُخّصوا بالفعل بالسكري.",
+        "en": "GlucoCare asks about age, sex, height, weight, blood pressure, activity, smoking, family history and symptoms. Glucose and HbA1c values are optional. The assessment is for adults aged 18–90 and is not intended for people already diagnosed with diabetes."}),
+    ({"low risk", "medium risk", "high risk", "risk level", "risk result", "مستوى الخطورة", "الخطورة", "النتيجة معناها", "معنى النتيجة"}, {
+        "ar": "مستوى Low أو Medium أو High هو تصنيف تقديري داخل النموذج وليس تشخيصًا. راجع العوامل المعروضة وملاحظة دقة النموذج، وناقش أي قلق أو نتيجة تحليل غير طبيعية مع طبيب. انخفاض المستوى لا يستبعد وجود مشكلة صحية.",
+        "en": "Low, Medium or High is an estimate produced by the model, not a diagnosis. Review the listed contributing factors and the model-limitations note, and discuss concerns or abnormal lab results with a clinician. A Low result does not rule out a health problem."}),
+    ({"no lab", "without lab", "without tests", "no hba1c", "no glucose", "من غير تحليل", "معنديش تحليل", "بدون تحاليل"}, {
+        "ar": "يمكنك إكمال التقييم بدون تحاليل، لكن النتيجة وقتها أقل دقة وتعتمد على إجابات الاستبيان فقط. لا تستخدمها لاتخاذ قرار طبي.",
+        "en": "You can complete the assessment without lab tests, but the estimate is less informative and relies on questionnaire answers only. Do not use it to make medical decisions."}),
+    ({"restart", "start over", "reset", "اعادة", "ابدأ من جديد", "من الاول"}, {
+        "ar": "للبدء من جديد اكتب Restart أو ابدأ من جديد، أو اضغط زر Start over أعلى الصفحة. سيعيد التطبيق أسئلة التقييم.",
+        "en": "To start again, type Restart or use the Start over button at the top of the page. The app will reset the assessment questions."}),
+    ({"change language", "switch language", "language button", "تغيير اللغة", "غير اللغة", "اللغة"}, {
+        "ar": "لتغيير اللغة اضغط زر اللغة أعلى الصفحة. تقدر تكمل المحادثة باللغة الجديدة من نفس المرحلة.",
+        "en": "To change the language, use the language button at the top of the page. The conversation continues in the selected language at the current step."}),
+]
+
+# A deliberately conservative allow-list. A message not matching a curated app topic
+# or a general diabetes/health topic is declined before it can reach the optional LLM.
+_SCOPE_TERMS = {
+    "diabetes", "diabetic", "blood sugar", "glucose", "hba1c", "a1c", "insulin", "prediabetes",
+    "symptom", "symptoms", "health", "medical", "doctor", "physician", "test result", "lab", "risk",
+    "glucocare", "app", "assessment", "prediction", "model", "medicine", "medication", "tired",
+    "fatigue", "thirst", "urination", "blood", "pressure", "pain",
+    "السكر", "سكري", "السكري", "جلوكوز", "الجلوكوز", "التراكمي", "السكر التراكمي", "انسولين",
+    "اعراض", "صحه", "صحية", "طبيب", "دكتور", "تحليل", "تحاليل", "نتيجه", "نتيجة", "خطوره",
+    "جلوكوكير", "التطبيق", "تقييم", "توقع", "دواء", "ادويه", "علاج", "ضغط", "وزن",
+    "تعب", "ارهاق", "عطش", "تبول", "الم", "وجع",
+}
+
+
+def lookup(text: str, lang: str):
+    value = re.sub(r"\s+", " ", text.lower()).strip()
+    for keys, answers in _ENTRIES:
+        if any(k in value for k in keys):
+            return answers[lang]
+    return None
+
+
+def is_in_scope(text: str) -> bool:
+    value = re.sub(r"\s+", " ", text.lower()).strip()
+    return any(term in value for term in _SCOPE_TERMS)
+
+
+def out_of_scope_message(lang: str) -> str:
+    if lang == "ar":
+        return "أقدر أساعدك في استخدام GlucoCare والمعلومات العامة عن السكري ونتيجة التقييم فقط. سؤالك خارج النطاق ده، فمش هقدر أجاوب عليه."
+    return "I can help with using GlucoCare, general diabetes information and understanding the assessment. This question is outside that scope, so I can't help with it."
+
+
+_DIAGNOSIS_REQUESTS = (
+    "do i have diabetes", "am i diabetic", "do i have sugar", "diagnose me",
+    "هل عندي سكر", "هل انا مريض سكر", "شخصني", "هل انا مصاب بالسكري",
+)
+
+_MEDICATION_REQUESTS = (
+    "what medicine should i take", "which medication should i take", "what drug should i take",
+    "what dose", "how much insulin", "change my medication", "stop my medication",
+    "prescribe", "recommend a medication", "recommend medicine", "what should i take",
+    "dose of", "اخد دواء ايه", "اخذ دواء ايه", "ايه العلاج", "ما العلاج", "جرعة",
+    "جرعه", "اكتبلي علاج", "اوصفلي دواء", "انسولين كام", "ازود الجرعه", "اوقف الدواء",
+)
+
+
+def safety_response(text: str, lang: str):
+    """Deterministic refusal for diagnosis and medication/treatment decisions."""
+    value = re.sub(r"\s+", " ", text.lower()).strip()
+    diagnosis_pattern = re.search(r"\b(do i have|am i|could i have|diagnose me).{0,45}\b(diabetes|diabetic|sugar)\b", value)
+    if any(phrase in value for phrase in _DIAGNOSIS_REQUESTS) or diagnosis_pattern:
+        if lang == "ar":
+            return "مينفعش أحدد إذا كنت مصابًا بالسكري من خلال المحادثة أو نتيجة النموذج. التشخيص يحتاج تقييمًا وتحاليل مناسبة لدى طبيب."
+        return "I can't determine whether you have diabetes through this chat or the model estimate. Diagnosis requires appropriate testing and evaluation by a clinician."
+    medication_pattern = re.search(
+        r"\b(what|which|recommend|prescribe|should i take|how much).{0,45}\b(medicine|medication|drug|insulin|dose)\b",
+        value,
+    )
+    if any(phrase in value for phrase in _MEDICATION_REQUESTS) or medication_pattern:
+        if lang == "ar":
+            return "مش هقدر أوصف دواء أو أحدد جرعة أو أطلب منك تغيير علاجك. اسأل طبيبك أو الصيدلي، ولو عندك أعراض شديدة اطلب رعاية طبية عاجلة."
+        return "I can't prescribe medication, recommend a dose, or tell you to change treatment. Please ask your clinician or pharmacist; seek urgent care for severe symptoms."
+    return None
